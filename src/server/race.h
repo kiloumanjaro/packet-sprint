@@ -25,11 +25,12 @@ typedef struct {
     Racer racers[MAX_PLAYERS];  /* index = player id */
 } Race;
 
-/* TODO(M1): lobby half: race_join, race_leave, race_ready.
-   TODO(M2): the rest. The rules are in PLAN.md section 5. Tests: tests/test_race.c. */
-int  race_join(Race *r, int id);        /* 0, or -1 if not in the lobby */
-void race_leave(Race *r, int id, long long now);
-void race_ready(Race *r, int id, long long now);
+int  race_join(Race *r, int id);    /* 0, or -1 if not in the lobby */
+void race_leave(Race *r, int id);
+int  race_ready(Race *r, int id);   /* 1 if this made the player ready, else 0 */
+
+/* TODO(M2): implement these. The rules are in PLAN.md section 5. Tests go in
+   tests/test_race.c. */
 void race_keys(Race *r, int id, const char *keys, long long now);
 
 /* Moves to the next phase if its time has come. Returns 1 if the phase changed.

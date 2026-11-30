@@ -1,5 +1,5 @@
-/* Server: one thread, one poll() loop. Working now (M0): connect, JOIN, roster,
-   PING, leave. Run make todo for what comes next. */
+/* Server: one thread, one poll() loop. Working now (M1): join, ready, leave,
+   and dropping silent connections. Run make todo for what comes next. */
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -15,11 +15,13 @@
 #include "common/config.h"
 #include "common/net.h"
 #include "common/protocol.h"
+#include "server/race.h"
 
 typedef struct {
     int fd;                     /* -1 = free slot */
     int id;                     /* player id, -1 until JOIN succeeds */
     int dead;                   /* close it at the end of this loop turn */
+    long long deadline;         /* dropped if silent until then (now_ms() time) */
     char name[MAX_NAME + 1];
     LineBuf in;
     char out[OUT_MAX];
@@ -27,6 +29,7 @@ typedef struct {
 } Conn;
 
 static Conn conns[MAX_CONNS];
+static Race race;
 
 static void conn_flush(Conn *c)
 {
@@ -79,20 +82,17 @@ static int is_player(const Conn *c)
     return c->fd >= 0 && c->id >= 0;
 }
 
-static int id_taken(int id)
-{
-    for (int i = 0; i < MAX_CONNS; i++)
-        if (is_player(&conns[i]) && conns[i].id == id)
-            return 1;
-    return 0;
-}
-
 static int name_taken(const char *name)
 {
     for (int i = 0; i < MAX_CONNS; i++)
         if (is_player(&conns[i]) && strcmp(conns[i].name, name) == 0)
             return 1;
     return 0;
+}
+
+static void send_player(Conn *to, const Conn *p)
+{
+    conn_send(to, "PLAYER %d %d %s\n", p->id, race.racers[p->id].ready, p->name);
 }
 
 static int make_token(unsigned long long *token)
@@ -131,15 +131,18 @@ static void handle_join(Conn *c, const char *args)
         conn_fail(c, "NAME_TAKEN");
         return;
     }
-    while (id < MAX_PLAYERS && id_taken(id))
+    while (id < MAX_PLAYERS && race.racers[id].in_use)
         id++;
     if (id == MAX_PLAYERS) {
         conn_fail(c, "FULL");
         return;
     }
-    /* TODO(M2): refuse with RACE_IN_PROGRESS outside the lobby. */
     if (make_token(&token) < 0) {
         conn_fail(c, "SERVER");
+        return;
+    }
+    if (race_join(&race, id) < 0) {
+        conn_fail(c, "RACE_IN_PROGRESS");
         return;
     }
 
@@ -149,15 +152,23 @@ static void handle_join(Conn *c, const char *args)
 
     /* TODO(M4): remember the token, HELLO has to repeat it. */
     conn_send(c, "WELCOME %d %016llx\n", c->id, token);
-
-    /* TODO(M1): the 0 in PLAYER is the ready flag, send the real one. */
     for (int i = 0; i < MAX_CONNS; i++) {
         if (!is_player(&conns[i]))
             continue;
-        conn_send(&conns[i], "PLAYER %d 0 %s\n", c->id, c->name);
+        send_player(&conns[i], c);
         if (&conns[i] != c)
-            conn_send(c, "PLAYER %d 0 %s\n", conns[i].id, conns[i].name);
+            send_player(c, &conns[i]);
     }
+}
+
+static void handle_ready(Conn *c)
+{
+    if (!race_ready(&race, c->id))
+        return;
+    printf("%s is ready\n", c->name);
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (is_player(&conns[i]))
+            send_player(&conns[i], c);
 }
 
 static void handle_line(Conn *c, const char *line)
@@ -170,7 +181,8 @@ static void handle_line(Conn *c, const char *line)
         conn_fail(c, "JOIN_FIRST");
     else if (proto_args(line, "PING") != NULL)
         conn_send(c, "PONG\n");
-    /* TODO(M1): READY. */
+    else if (proto_args(line, "READY") != NULL)
+        handle_ready(c);
     /* TODO(M3): KEYS. */
     else
         conn_fail(c, "BAD_MESSAGE");
@@ -190,6 +202,8 @@ static void conn_read(Conn *c)
         handle_line(c, line);
     if (!c->dead && more < 0)
         conn_fail(c, "BAD_MESSAGE");
+    if (c->id >= 0)             /* bytes sent before JOIN do not buy more time */
+        c->deadline = now_ms() + DEAD_MS;
 }
 
 static void accept_one(int listener)
@@ -206,6 +220,7 @@ static void accept_one(int listener)
             memset(&conns[i], 0, sizeof conns[i]);
             conns[i].fd = fd;
             conns[i].id = -1;
+            conns[i].deadline = now_ms() + JOIN_LIMIT_MS;
             return;
         }
     close(fd);
@@ -227,12 +242,41 @@ static void reap(void)
             conns[i].out_len = 0;
             if (conns[i].id < 0)
                 continue;
+            race_leave(&race, conns[i].id);
             printf("%s left\n", conns[i].name);
             for (int j = 0; j < MAX_CONNS; j++)
                 if (is_player(&conns[j]))
                     conn_send(&conns[j], "LEFT %d\n", conns[i].id);
         }
     }
+}
+
+static void expire(void)
+{
+    long long now = now_ms();
+
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].fd >= 0 && conns[i].deadline <= now)
+            conns[i].dead = 1;
+}
+
+/* Milliseconds until the nearest deadline, or -1 (wait forever) if there is none. */
+static int next_timeout(void)
+{
+    long long now = now_ms();
+    int best = -1;
+
+    /* TODO(M2): include race_timeout(). */
+    for (int i = 0; i < MAX_CONNS; i++) {
+        int left;
+
+        if (conns[i].fd < 0)
+            continue;
+        left = conns[i].deadline > now ? (int)(conns[i].deadline - now) : 0;
+        if (best < 0 || left < best)
+            best = left;
+    }
+    return best;
 }
 
 static int listen_on(int port)
@@ -287,9 +331,7 @@ int main(int argc, char **argv)
                 fds[1 + i].events |= POLLOUT;
         }
 
-        /* TODO(M1): the timeout comes from JOIN_LIMIT_MS and DEAD_MS. */
-        /* TODO(M2): and from race_timeout(). */
-        if (poll(fds, 1 + MAX_CONNS, -1) < 0) {
+        if (poll(fds, 1 + MAX_CONNS, next_timeout()) < 0) {
             if (errno == EINTR)
                 continue;
             perror("poll");
@@ -304,6 +346,7 @@ int main(int argc, char **argv)
             if (!conns[i].dead && (fds[1 + i].revents & (POLLIN | POLLHUP | POLLERR)))
                 conn_read(&conns[i]);
         }
+        expire();               /* after reading, so data that already arrived counts */
         reap();
         if (fds[0].revents & POLLIN)
             accept_one(listener);

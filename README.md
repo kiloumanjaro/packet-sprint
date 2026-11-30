@@ -3,8 +3,8 @@
 A multiplayer typing race for the terminal, in C. One server, 2 to 8 players, TCP and UDP.
 CMSC 137 course project.
 
-**Right now (M0):** players can connect, join, see each other and leave. No race yet.
-The next work is M1 in [PLAN.md](PLAN.md#7-milestones).
+**Right now (M1):** players can join, become ready, see each other and leave. A silent player is
+dropped. No race yet. The next work is M2, M3 and M4 in [PLAN.md](PLAN.md#7-milestones).
 
 ## Run it
 
@@ -18,7 +18,7 @@ make test               # build everything and run the tests
 ./build/client ben      # terminal 3
 ```
 
-Each client prints the server's messages. Type `PING` and press Enter to get `PONG`.
+Type `READY` and press Enter in one client, and both show it.
 
 From another computer on the same network: `./build/client ben <server address>`.
 
@@ -30,7 +30,7 @@ From another computer on the same network: `./build/client ben <server address>`
 4. [src/server/main.c](src/server/main.c): start at `main()` at the bottom.
 5. [CONTRIBUTING.md](CONTRIBUTING.md): how to make a change.
 
-Then run `make todo` and pick something from the current milestone.
+Then run `make todo` and pick a milestone that has no owner.
 
 ## Where things are
 
@@ -42,7 +42,7 @@ src/common/     used by both programs
   typing        the rule for correct and wrong keys
 src/server/
   main.c        sockets and the poll() loop
-  race          game rules, no sockets           (M1, M2)
+  race          game rules, no sockets           (lobby done, rest M2)
   udp           discovery and live standings     (M4)
 src/client/
   main.c        connection and the select() loop

@@ -124,16 +124,16 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/common/net.{h,c}` | Line buffering, clock, socket options | Done |
 | `src/common/protocol.{h,c}` | Message splitting, name check | Done |
 | `src/common/typing.{h,c}` | The typing rule both sides share | Done |
-| `src/server/main.c` | Sockets and the `poll()` loop | M0 done, grows in M1 to M4 |
-| `src/server/race.{h,c}` | Game rules, no sockets | Interface only, M1 and M2 |
+| `src/server/main.c` | Sockets and the `poll()` loop | M1 done, grows in M2 to M4 |
+| `src/server/race.{h,c}` | Game rules, no sockets | Lobby done, the rest is M2 |
 | `src/server/udp.{h,c}` | Server side of UDP | Interface only, M4 |
-| `src/client/main.c` | Connection and the `select()` loop | M0 done, grows in M1 to M4 |
+| `src/client/main.c` | Connection and the `select()` loop | M1 done, grows in M3 to M4 |
 | `src/client/term.{h,c}` | Raw keyboard mode | Interface only, M3 |
 | `src/client/udp.{h,c}` | Client side of UDP | Created in M4 |
 | `src/client/ui.{h,c}` | The four screens | Created in M5, see section 10 |
 | `tests/test_common.c` | Unit tests for `src/common` | Done |
-| `tests/test_race.c` | Unit tests for the rules | Created in M1 |
-| `tests/smoke.py` | Starts the real server and client and talks to them | M0 done, grows each milestone |
+| `tests/test_race.c` | Unit tests for the rules | Lobby done, the rest is M2 |
+| `tests/smoke.py` | Starts the real server and client and talks to them | M1 done, grows each milestone |
 
 ## 5. Race rules
 
@@ -181,7 +181,7 @@ If every player leaves, the server returns to LOBBY from any phase.
 | Client stops reading | Over 8192 unsent bytes: disconnect, so others are not delayed |
 | Name contains terminal escape codes | Only letters, digits, `_` and `-`, 1 to 12 characters |
 | Server sends escape codes | Client prints only printable ASCII from the network |
-| Connections that never JOIN | Dropped after 5 seconds (M1). At most 12 sockets in total |
+| Connections that never JOIN | Dropped after 5 seconds. At most 12 sockets in total |
 | Forged HELLO steals someone's standings | HELLO must repeat the random token from WELCOME |
 | Writing to a closed socket | `SIGPIPE` ignored, the send error is handled |
 | Program crashes in raw mode | Terminal restored on exit, Ctrl-C and SIGTERM (M3) |
@@ -196,7 +196,7 @@ problem cannot leave us without a demo. We are 3 people with about 2 weeks.
 | | Deliverable | Done when | Time | Owner |
 |---|---|---|---|---|
 | M0 | Skeleton: connect, JOIN, roster, PING, tests | `make test` passes | Done | |
-| M1 | Lobby: READY, notices, PING and JOIN timeouts, client PING | Two clients see each other become ready. A silent one is dropped | 2 to 3 days | |
+| M1 | Lobby: READY, notices, PING and JOIN timeouts, client PING | Two clients see each other become ready. A silent one is dropped | Done | |
 | M2 | Race engine: phases, countdown, START, time limit, results | `tests/test_race.c` plays a full race with a fake clock | 3 to 4 days | ____ |
 | M3 | Typing: raw mode, KEYS, standings over TCP | Two people can race to the end, with plain output | 3 to 4 days | ____ |
 | M4 | UDP: discovery, HELLO, standings, `--tcp` | Standings arrive by UDP, and still arrive with UDP blocked | 3 to 4 days | ____ |
@@ -252,7 +252,7 @@ Check with the instructor before cutting all UDP.
 | 2 weeks for 3 people leaves little slack | High | TCP game first, then the cut list in section 7 |
 | `main.c` merge conflicts | Medium | Small pull requests, agree first |
 
-**Not verified yet:** macOS, native Linux, two machines, and anything using UDP. M0 was built
+**Not verified yet:** macOS, native Linux, two machines, and anything using UDP. M0 and M1 were built
 and tested on Ubuntu under WSL 2 only.
 
 ## 10. Decisions

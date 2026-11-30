@@ -30,7 +30,7 @@ cd packet-sprint
 make test
 ```
 
-You should see `test_common: ok` and `smoke: ok`.
+You should see `test_common: ok`, `test_race: ok` and `smoke: ok`.
 
 Playing on one machine, with a terminal per player, needs no network setup, even in WSL.
 
@@ -71,9 +71,9 @@ We have not tried these steps between two laptops yet.
 
 ## Make a change
 
-1. Pick an item from the current milestone (`make todo`) and put your name in the Owner column
+1. Pick a milestone with no owner (`make todo` lists its work) and put your name in the Owner column
    of [PLAN.md](PLAN.md#7-milestones).
-2. Make a branch: `git switch -c m1-ready`.
+2. Make a branch: `git switch -c m2-countdown`.
 3. Write the code and its test. Remove the `TODO` you finished.
 4. Run `make test`, and `make debug` before asking for review.
 5. Open a pull request. One other person reads it before merging.

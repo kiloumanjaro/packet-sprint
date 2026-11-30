@@ -1,5 +1,5 @@
-/* Client. Working now (M0): connects, joins, prints what the server says, and sends
-   each line you type as a raw protocol message (try PING).
+/* Client. Working now (M1): joins, shows who joins, is ready or leaves, and keeps the
+   connection alive. Each line you type is sent as a raw message (try READY).
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
@@ -16,6 +16,8 @@
 #include "common/config.h"
 #include "common/net.h"
 #include "common/protocol.h"
+
+static char names[MAX_PLAYERS][MAX_NAME + 1];   /* empty = nobody has that id */
 
 static int connect_to(const char *host, const char *port)
 {
@@ -64,12 +66,42 @@ static void print_safe(const char *s)
     fflush(stdout);
 }
 
+static void handle_line(const char *line)
+{
+    const char *args;
+    char name[MAX_NAME + 2];
+    int id, ready;
+
+    if ((args = proto_args(line, "PLAYER")) != NULL) {
+        if (sscanf(args, "%d %d %13s", &id, &ready, name) != 3 ||   /* 13 = MAX_NAME + 1 */
+            id < 0 || id >= MAX_PLAYERS || ready < 0 || ready > 1 || !name_valid(name))
+            return;
+        if (names[id][0] == '\0') {
+            strcpy(names[id], name);    /* fits: name_valid() checked the length */
+            printf("%s joined\n", name);
+        }
+        if (ready)
+            printf("%s is ready\n", name);
+        fflush(stdout);
+    } else if ((args = proto_args(line, "LEFT")) != NULL) {
+        if (sscanf(args, "%d", &id) != 1 || id < 0 || id >= MAX_PLAYERS ||
+            names[id][0] == '\0')
+            return;
+        printf("%s left\n", names[id]);
+        fflush(stdout);
+        names[id][0] = '\0';            /* TODO(M2): mid-race, keep it until LOBBY */
+    } else if (proto_args(line, "PONG") == NULL) {
+        print_safe(line);
+    }
+}
+
 int main(int argc, char **argv)
 {
     static LineBuf from_server, from_keyboard;
     char line[MAX_LINE], msg[MAX_LINE + 1], default_port[8];
     const char *host = argc > 2 ? argv[2] : "127.0.0.1";    /* TODO(M4): discovery */
     const char *port = argc > 3 ? argv[3] : default_port;
+    long long last_heard, next_ping;
     int sock, got, n, more;
 
     snprintf(default_port, sizeof default_port, "%d", DEFAULT_PORT);
@@ -91,14 +123,25 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    last_heard = now_ms();
+    next_ping = last_heard + PING_MS;
     for (;;) {
         fd_set fds;
+        struct timeval tv;
+        long long wait = next_ping;
+
+        if (last_heard + DEAD_MS < wait)
+            wait = last_heard + DEAD_MS;
+        wait -= now_ms();
+        if (wait < 0)
+            wait = 0;
+        tv.tv_sec = wait / 1000;
+        tv.tv_usec = wait % 1000 * 1000;
 
         FD_ZERO(&fds);
         FD_SET(STDIN_FILENO, &fds);
         FD_SET(sock, &fds);
-        /* TODO(M1): timeout so PING goes out every PING_MS. */
-        if (select(sock + 1, &fds, NULL, NULL, NULL) < 0) {
+        if (select(sock + 1, &fds, NULL, NULL, &tv) < 0) {
             if (errno == EINTR)
                 continue;
             perror("select");
@@ -107,8 +150,10 @@ int main(int argc, char **argv)
 
         if (FD_ISSET(sock, &fds)) {
             got = linebuf_read(&from_server, sock);
+            if (got > 0)
+                last_heard = now_ms();
             while ((more = linebuf_next(&from_server, line)) == 1)
-                print_safe(line);
+                handle_line(line);
             if (got == 0 || got == -2 || more < 0) {
                 fprintf(stderr, "disconnected\n");
                 return 1;
@@ -126,6 +171,18 @@ int main(int argc, char **argv)
             }
             if (got == 0 || got == -2 || more < 0)
                 return 0;
+        }
+
+        if (now_ms() - last_heard >= DEAD_MS) {
+            fprintf(stderr, "server not responding\n");
+            return 1;
+        }
+        if (now_ms() >= next_ping) {
+            if (send_all(sock, "PING\n", 5) < 0) {
+                perror("send");
+                return 1;
+            }
+            next_ping = now_ms() + PING_MS;
         }
     }
 }

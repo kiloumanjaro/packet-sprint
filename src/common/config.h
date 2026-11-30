@@ -19,10 +19,18 @@
 #define TICK_MS         100     /* how often STANDINGS go out during a race */
 #define RACE_LIMIT_MS   120000
 #define RESULTS_MS      8000
-#define JOIN_LIMIT_MS   5000    /* a new connection must send JOIN within this */
-#define PING_MS         5000    /* client sends PING this often */
-#define DEAD_MS         15000   /* silent this long = treated as disconnected */
 #define HELLO_MS        1000    /* client sends UDP HELLO this often */
 #define UDP_STALE_MS    3000    /* no HELLO for this long = send STANDINGS over TCP */
+
+/* The Makefile shortens these three for the timeout tests. */
+#ifndef JOIN_LIMIT_MS
+#define JOIN_LIMIT_MS   5000    /* a new connection must send JOIN within this */
+#endif
+#ifndef PING_MS
+#define PING_MS         5000    /* client sends PING this often */
+#endif
+#ifndef DEAD_MS
+#define DEAD_MS         15000   /* silent this long = treated as disconnected */
+#endif
 
 #endif
