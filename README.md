@@ -1,0 +1,62 @@
+# Packet Sprint
+
+A multiplayer typing race for the terminal, in C. One server, 2 to 8 players, TCP and UDP.
+CMSC 137 course project.
+
+**Right now (M0):** players can connect, join, see each other and leave. No race yet.
+The next work is M1 in [PLAN.md](PLAN.md#7-milestones).
+
+## Run it
+
+You need `gcc` or `clang`, `make` and `python3` (tests only). On Windows, use WSL. Setup for each
+platform is in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+```
+make test               # build everything and run the tests
+./build/server          # terminal 1
+./build/client ana      # terminal 2
+./build/client ben      # terminal 3
+```
+
+Each client prints the server's messages. Type `PING` and press Enter to get `PONG`.
+
+From another computer on the same network: `./build/client ben <server address>`.
+
+## New here? Read in this order (about 25 minutes)
+
+1. This page, and run the commands above.
+2. [PLAN.md](PLAN.md): what we are building, why, and who does what.
+3. [docs/PROTOCOL.md](docs/PROTOCOL.md): the messages between client and server.
+4. [src/server/main.c](src/server/main.c): start at `main()` at the bottom.
+5. [CONTRIBUTING.md](CONTRIBUTING.md): how to make a change.
+
+Then run `make todo` and pick something from the current milestone.
+
+## Where things are
+
+```
+src/common/     used by both programs
+  config.h      every limit and timer
+  net           turns a TCP byte stream into lines, clock, socket options
+  protocol      splits messages, checks names
+  typing        the rule for correct and wrong keys
+src/server/
+  main.c        sockets and the poll() loop
+  race          game rules, no sockets           (M1, M2)
+  udp           discovery and live standings     (M4)
+src/client/
+  main.c        connection and the select() loop
+  term          raw keyboard mode                (M3)
+data/           the sentences
+tests/          unit tests, and a test against the real server
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `make` | Build `build/server` and `build/client` |
+| `make test` | Build and run all tests |
+| `make debug` | Same, with memory error checking |
+| `make todo` | List unfinished work by milestone |
+| `make clean` | Delete `build/` (also after `make debug`, to go back to a normal build) |

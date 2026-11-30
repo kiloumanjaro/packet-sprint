@@ -1,0 +1,28 @@
+#ifndef CONFIG_H
+#define CONFIG_H
+
+/* Every tunable number in the project. docs/PROTOCOL.md explains the wire ones. */
+
+#define PROTO_VERSION   1
+#define DEFAULT_PORT    13700   /* the same number for TCP and UDP */
+
+#define MIN_PLAYERS     2
+#define MAX_PLAYERS     8
+#define MAX_CONNS       12      /* players + a few sockets that have not sent JOIN yet */
+#define MAX_NAME        12
+#define MAX_SENTENCE    200
+#define MAX_WRONG       20      /* mistakes a player can pile up before backspacing */
+#define MAX_LINE        512     /* one TCP message, newline included */
+#define OUT_MAX         8192    /* unsent bytes per client before the server drops it */
+
+#define COUNTDOWN_MS    3000
+#define TICK_MS         100     /* how often STANDINGS go out during a race */
+#define RACE_LIMIT_MS   120000
+#define RESULTS_MS      8000
+#define JOIN_LIMIT_MS   5000    /* a new connection must send JOIN within this */
+#define PING_MS         5000    /* client sends PING this often */
+#define DEAD_MS         15000   /* silent this long = treated as disconnected */
+#define HELLO_MS        1000    /* client sends UDP HELLO this often */
+#define UDP_STALE_MS    3000    /* no HELLO for this long = send STANDINGS over TCP */
+
+#endif

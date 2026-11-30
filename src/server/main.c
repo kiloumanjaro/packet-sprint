@@ -1,0 +1,311 @@
+/* Server: one thread, one poll() loop. Working now (M0): connect, JOIN, roster,
+   PING, leave. Run make todo for what comes next. */
+
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "common/config.h"
+#include "common/net.h"
+#include "common/protocol.h"
+
+typedef struct {
+    int fd;                     /* -1 = free slot */
+    int id;                     /* player id, -1 until JOIN succeeds */
+    int dead;                   /* close it at the end of this loop turn */
+    char name[MAX_NAME + 1];
+    LineBuf in;
+    char out[OUT_MAX];
+    int out_len;
+} Conn;
+
+static Conn conns[MAX_CONNS];
+
+static void conn_flush(Conn *c)
+{
+    while (c->out_len > 0) {
+        ssize_t n = send(c->fd, c->out, c->out_len, 0);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                c->dead = 1;
+            return;             /* the rest goes out when poll() says POLLOUT */
+        }
+        c->out_len -= (int)n;
+        memmove(c->out, c->out + n, c->out_len);
+    }
+}
+
+/* Queues one message. fmt must end in a newline. */
+static void conn_send(Conn *c, const char *fmt, ...)
+{
+    char line[MAX_LINE];
+    va_list ap;
+    int n;
+
+    if (c->dead)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+
+    /* A client this far behind is stuck. Dropping it keeps the others on time. */
+    if (n < 0 || n >= MAX_LINE || c->out_len + n > OUT_MAX) {
+        c->dead = 1;
+        return;
+    }
+    memcpy(c->out + c->out_len, line, n);
+    c->out_len += n;
+    conn_flush(c);
+}
+
+static void conn_fail(Conn *c, const char *code)
+{
+    conn_send(c, "ERROR %s\n", code);
+    c->dead = 1;
+}
+
+static int is_player(const Conn *c)
+{
+    return c->fd >= 0 && c->id >= 0;
+}
+
+static int id_taken(int id)
+{
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (is_player(&conns[i]) && conns[i].id == id)
+            return 1;
+    return 0;
+}
+
+static int name_taken(const char *name)
+{
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (is_player(&conns[i]) && strcmp(conns[i].name, name) == 0)
+            return 1;
+    return 0;
+}
+
+static int make_token(unsigned long long *token)
+{
+    FILE *f = fopen("/dev/urandom", "rb");
+    size_t got;
+
+    if (f == NULL)
+        return -1;
+    got = fread(token, sizeof *token, 1, f);
+    fclose(f);
+    return got == 1 ? 0 : -1;
+}
+
+static void handle_join(Conn *c, const char *args)
+{
+    unsigned long long token;
+    char *name;
+    long version = strtol(args, &name, 10);
+    int id = 0;
+
+    if (c->id >= 0) {
+        conn_fail(c, "BAD_MESSAGE");
+        return;
+    }
+    if (name == args || version != PROTO_VERSION) {
+        conn_fail(c, "VERSION");
+        return;
+    }
+    if (*name != ' ' || !name_valid(name + 1)) {
+        conn_fail(c, "BAD_NAME");
+        return;
+    }
+    name++;
+    if (name_taken(name)) {
+        conn_fail(c, "NAME_TAKEN");
+        return;
+    }
+    while (id < MAX_PLAYERS && id_taken(id))
+        id++;
+    if (id == MAX_PLAYERS) {
+        conn_fail(c, "FULL");
+        return;
+    }
+    /* TODO(M2): refuse with RACE_IN_PROGRESS outside the lobby. */
+    if (make_token(&token) < 0) {
+        conn_fail(c, "SERVER");
+        return;
+    }
+
+    c->id = id;
+    strcpy(c->name, name);      /* fits: name_valid() checked the length */
+    printf("%s joined as %d\n", c->name, c->id);
+
+    /* TODO(M4): remember the token, HELLO has to repeat it. */
+    conn_send(c, "WELCOME %d %016llx\n", c->id, token);
+
+    /* TODO(M1): the 0 in PLAYER is the ready flag, send the real one. */
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (!is_player(&conns[i]))
+            continue;
+        conn_send(&conns[i], "PLAYER %d 0 %s\n", c->id, c->name);
+        if (&conns[i] != c)
+            conn_send(c, "PLAYER %d 0 %s\n", conns[i].id, conns[i].name);
+    }
+}
+
+static void handle_line(Conn *c, const char *line)
+{
+    const char *args;
+
+    if ((args = proto_args(line, "JOIN")) != NULL)
+        handle_join(c, args);
+    else if (c->id < 0)
+        conn_fail(c, "JOIN_FIRST");
+    else if (proto_args(line, "PING") != NULL)
+        conn_send(c, "PONG\n");
+    /* TODO(M1): READY. */
+    /* TODO(M3): KEYS. */
+    else
+        conn_fail(c, "BAD_MESSAGE");
+}
+
+static void conn_read(Conn *c)
+{
+    char line[MAX_LINE];
+    int got = linebuf_read(&c->in, c->fd);
+    int more = 0;
+
+    if (got == 0 || got == -2) {
+        c->dead = 1;
+        return;
+    }
+    while (!c->dead && (more = linebuf_next(&c->in, line)) == 1)
+        handle_line(c, line);
+    if (!c->dead && more < 0)
+        conn_fail(c, "BAD_MESSAGE");
+}
+
+static void accept_one(int listener)
+{
+    int fd = accept(listener, NULL, NULL);
+
+    if (fd < 0)
+        return;
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].fd < 0) {
+            if (set_nonblocking(fd) < 0)
+                break;
+            set_nodelay(fd);
+            memset(&conns[i], 0, sizeof conns[i]);
+            conns[i].fd = fd;
+            conns[i].id = -1;
+            return;
+        }
+    close(fd);
+}
+
+/* Closes dead connections. Announcing one can kill another, so repeat until clean. */
+static void reap(void)
+{
+    int again = 1;
+
+    while (again) {
+        again = 0;
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (conns[i].fd < 0 || !conns[i].dead)
+                continue;
+            again = 1;
+            close(conns[i].fd);
+            conns[i].fd = -1;
+            conns[i].out_len = 0;
+            if (conns[i].id < 0)
+                continue;
+            printf("%s left\n", conns[i].name);
+            for (int j = 0; j < MAX_CONNS; j++)
+                if (is_player(&conns[j]))
+                    conn_send(&conns[j], "LEFT %d\n", conns[i].id);
+        }
+    }
+}
+
+static int listen_on(int port)
+{
+    struct sockaddr_in addr;
+    int on = 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((unsigned short)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(fd, 16) < 0 ||
+        set_nonblocking(fd) < 0)
+        return -1;
+    return fd;
+}
+
+int main(int argc, char **argv)
+{
+    int port = argc > 1 ? atoi(argv[1]) : DEFAULT_PORT;
+    int listener;
+
+    if (argc > 2 || port < 1 || port > 65535) {
+        fprintf(stderr, "usage: %s [port]\n", argv[0]);
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);   /* a vanished client must not kill the server */
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+    for (int i = 0; i < MAX_CONNS; i++)
+        conns[i].fd = -1;
+
+    listener = listen_on(port);
+    if (listener < 0) {
+        perror("listen");
+        return 1;
+    }
+    printf("listening on port %d\n", port);
+
+    for (;;) {
+        struct pollfd fds[1 + MAX_CONNS];
+
+        fds[0].fd = listener;
+        fds[0].events = POLLIN;
+        for (int i = 0; i < MAX_CONNS; i++) {
+            fds[1 + i].fd = conns[i].fd;    /* poll() skips negative fds */
+            fds[1 + i].events = POLLIN;
+            if (conns[i].out_len > 0)
+                fds[1 + i].events |= POLLOUT;
+        }
+
+        /* TODO(M1): the timeout comes from JOIN_LIMIT_MS and DEAD_MS. */
+        /* TODO(M2): and from race_timeout(). */
+        if (poll(fds, 1 + MAX_CONNS, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("poll");
+            return 1;
+        }
+
+        for (int i = 0; i < MAX_CONNS; i++) {
+            if (conns[i].fd < 0)
+                continue;
+            if (fds[1 + i].revents & POLLOUT)
+                conn_flush(&conns[i]);
+            if (!conns[i].dead && (fds[1 + i].revents & (POLLIN | POLLHUP | POLLERR)))
+                conn_read(&conns[i]);
+        }
+        reap();
+        if (fds[0].revents & POLLIN)
+            accept_one(listener);
+    }
+}

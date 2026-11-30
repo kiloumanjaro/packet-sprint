@@ -1,0 +1,12 @@
+A packet that arrives late to a live race is worth less than one that never left.
+The router read the address, checked its table, and sent the frame on its way.
+Nobody notices the network until the moment it stops working.
+Every handshake begins with someone willing to speak first.
+Please wait for the countdown before you start typing this sentence.
+The old modem sang its strange little song and the house went quiet to listen.
+Rain tapped on the jeepney roof while the whole row of students slept.
+She fixed the bug at midnight, broke it again by one, and finally understood it by two.
+Collisions happen on a shared wire, so polite stations listen before they talk.
+Coffee first, then the checksum, then we can argue about the window size.
+A good protocol says what to do when things go wrong, not only when they go right.
+The fastest typist in the room still has to wait for the slowest acknowledgment.
