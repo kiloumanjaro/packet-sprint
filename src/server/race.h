@@ -20,6 +20,8 @@ typedef struct {
 typedef struct {
     Phase phase;
     long long phase_start;
+    long long race_start;   /* kept apart from phase_start, which moves on entering RESULTS */
+    long long race_end;
     int round;
     char sentence[MAX_SENTENCE + 1];
     Racer racers[MAX_PLAYERS];  /* index = player id */
@@ -29,18 +31,21 @@ int  race_join(Race *r, int id);    /* 0, or -1 if not in the lobby */
 void race_leave(Race *r, int id);
 int  race_ready(Race *r, int id);   /* 1 if this made the player ready, else 0 */
 
-/* TODO(M2): implement these. The rules are in PLAN.md section 5. Tests go in
-   tests/test_race.c. */
+/* Ignored outside RACE, after the time limit, and for anyone not still racing. */
 void race_keys(Race *r, int id, const char *keys, long long now);
 
-/* Moves to the next phase if its time has come. Returns 1 if the phase changed.
-   next_sentence is copied in when a race starts. */
+/* Moves to the next phase if its time has come. Returns 1 if the phase changed. Makes
+   at most one change per call, so the server can announce each one. next_sentence is
+   copied in when a race starts. */
 int  race_tick(Race *r, const char *next_sentence, long long now);
 
-/* Milliseconds until race_tick() must run next, or -1 for "no timer". This is what
-   poll() gets as its timeout. */
+/* Milliseconds until race_tick() must run next: 0 if a change is already due, -1 for
+   "no timer". */
 int  race_timeout(const Race *r, long long now);
 
 int  race_wpm(const Race *r, int id, long long now);
+
+/* Fills order with player ids, best first. Returns how many there are. */
+int  race_ranking(const Race *r, int order[MAX_PLAYERS]);
 
 #endif
