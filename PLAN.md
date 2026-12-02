@@ -126,6 +126,7 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/common/typing.{h,c}` | The typing rule both sides share | Done |
 | `src/server/main.c` | Sockets and the `poll()` loop | M1 done, grows in M2 to M4 |
 | `src/server/race.{h,c}` | Game rules, no sockets | Lobby done, the rest is M2 |
+| `src/server/sentences.{h,c}` | Loads the sentences, picks one at random | Done |
 | `src/server/udp.{h,c}` | Server side of UDP | Interface only, M4 |
 | `src/client/main.c` | Connection and the `select()` loop | M1 done, grows in M3 to M4 |
 | `src/client/term.{h,c}` | Raw keyboard mode | Interface only, M3 |
@@ -133,6 +134,7 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/client/ui.{h,c}` | The four screens | Created in M5, see section 10 |
 | `tests/test_common.c` | Unit tests for `src/common` | Done |
 | `tests/test_race.c` | Unit tests for the rules | Lobby done, the rest is M2 |
+| `tests/test_sentences.c` | Unit tests for the sentences | Done |
 | `tests/smoke.py` | Starts the real server and client and talks to them | M1 done, grows each milestone |
 
 ## 5. Race rules

@@ -33,9 +33,14 @@ build/test_race: tests/test_race.c src/server/race.c $(COMMON) $(HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Isrc -o $@ $(filter %.c,$^)
 
-test: all build/server_fast build/client_fast build/test_common build/test_race
+build/test_sentences: tests/test_sentences.c src/server/sentences.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Isrc -o $@ $(filter %.c,$^)
+
+test: all build/server_fast build/client_fast build/test_common build/test_race build/test_sentences
 	./build/test_common
 	./build/test_race
+	./build/test_sentences
 	python3 tests/smoke.py
 
 # Rebuild everything with memory and undefined-behaviour checking, then test.

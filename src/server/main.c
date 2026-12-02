@@ -16,6 +16,7 @@
 #include "common/net.h"
 #include "common/protocol.h"
 #include "server/race.h"
+#include "server/sentences.h"
 
 typedef struct {
     int fd;                     /* -1 = free slot */
@@ -302,6 +303,7 @@ int main(int argc, char **argv)
 {
     int port = argc > 1 ? atoi(argv[1]) : DEFAULT_PORT;
     int listener;
+    char err[256];
 
     if (argc > 2 || port < 1 || port > 65535) {
         fprintf(stderr, "usage: %s [port]\n", argv[0]);
@@ -312,6 +314,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < MAX_CONNS; i++)
         conns[i].fd = -1;
 
+    srand((unsigned)now_ms());
+    if (sentences_load("data/sentences.txt", err, sizeof err) < 0) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
     listener = listen_on(port);
     if (listener < 0) {
         perror("listen");

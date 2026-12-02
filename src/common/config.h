@@ -11,6 +11,7 @@
 #define MAX_CONNS       12      /* players + a few sockets that have not sent JOIN yet */
 #define MAX_NAME        12
 #define MAX_SENTENCE    200
+#define MAX_SENTENCES   64
 #define MAX_WRONG       20      /* mistakes a player can pile up before backspacing */
 #define MAX_LINE        512     /* one TCP message, newline included */
 #define OUT_MAX         8192    /* unsent bytes per client before the server drops it */

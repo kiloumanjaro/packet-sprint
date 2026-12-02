@@ -30,7 +30,7 @@ cd packet-sprint
 make test
 ```
 
-You should see `test_common: ok`, `test_race: ok` and `smoke: ok`.
+You should see `test_common: ok`, `test_race: ok`, `test_sentences: ok` and `smoke: ok`.
 
 Playing on one machine, with a terminal per player, needs no network setup, even in WSL.
 
