@@ -16,10 +16,17 @@
 #define MAX_LINE        512     /* one TCP message, newline included */
 #define OUT_MAX         8192    /* unsent bytes per client before the server drops it */
 
+/* The Makefile shortens these three for the race tests. */
+#ifndef COUNTDOWN_MS
 #define COUNTDOWN_MS    3000
-#define TICK_MS         100     /* how often STANDINGS go out during a race */
+#endif
+#ifndef RACE_LIMIT_MS
 #define RACE_LIMIT_MS   120000
+#endif
+#ifndef RESULTS_MS
 #define RESULTS_MS      8000
+#endif
+#define TICK_MS         100     /* how often STANDINGS go out during a race */
 #define HELLO_MS        1000    /* client sends UDP HELLO this often */
 #define UDP_STALE_MS    3000    /* no HELLO for this long = send STANDINGS over TCP */
 

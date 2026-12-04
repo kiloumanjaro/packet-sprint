@@ -1,5 +1,6 @@
-/* Client. Working now (M1): joins, shows who joins, is ready or leaves, and keeps the
-   connection alive. Each line you type is sent as a raw message (try READY).
+/* Client. Working now (M2): joins, shows who joins, is ready or leaves, shows the
+   countdown, the sentence and the results, and keeps the connection alive. Each line
+   you type is sent as a raw message (try READY).
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
@@ -8,6 +9,7 @@
 #include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -18,6 +20,8 @@
 #include "common/protocol.h"
 
 static char names[MAX_PLAYERS][MAX_NAME + 1];   /* empty = nobody has that id */
+static int gone[MAX_PLAYERS];   /* left mid-race: name kept for RESULTS, cleared at LOBBY */
+static int racing;              /* between START and LOBBY */
 
 static int connect_to(const char *host, const char *port)
 {
@@ -66,11 +70,39 @@ static void print_safe(const char *s)
     fflush(stdout);
 }
 
+/* "1 0:62:11400 1:0:-" becomes "Round 1 results: 1. ana 62 wpm 11.4 s, 2. ben 0 wpm
+   did not finish". Stops at the first entry it cannot read. */
+static void print_results(const char *args)
+{
+    char took[8];
+    int round, id, wpm, n, place = 1;
+
+    if (sscanf(args, "%d%n", &round, &n) != 1)
+        return;
+    printf("Round %d results:", round);
+    for (args += n; sscanf(args, " %d:%d:%7[0-9-]%n", &id, &wpm, took, &n) == 3; args += n) {
+        long ms = atol(took);
+
+        if (id < 0 || id >= MAX_PLAYERS)
+            break;
+        printf("%s %d. %s %d wpm ", place > 1 ? "," : "", place,
+               names[id][0] != '\0' ? names[id] : "?", wpm);
+        if (took[0] == '-')
+            printf("did not finish");
+        else
+            printf("%ld.%ld s", ms / 1000, ms % 1000 / 100);
+        place++;
+    }
+    putchar('\n');
+    fflush(stdout);
+}
+
 static void handle_line(const char *line)
 {
     const char *args;
-    char name[MAX_NAME + 2];
-    int id, ready;
+    char name[MAX_NAME + 2], *rest;
+    int id, ready, ms;
+    long round;
 
     if ((args = proto_args(line, "PLAYER")) != NULL) {
         if (sscanf(args, "%d %d %13s", &id, &ready, name) != 3 ||   /* 13 = MAX_NAME + 1 */
@@ -89,7 +121,33 @@ static void handle_line(const char *line)
             return;
         printf("%s left\n", names[id]);
         fflush(stdout);
-        names[id][0] = '\0';            /* TODO(M2): mid-race, keep it until LOBBY */
+        if (racing)
+            gone[id] = 1;
+        else
+            names[id][0] = '\0';
+    } else if ((args = proto_args(line, "COUNTDOWN")) != NULL) {
+        if (sscanf(args, "%d", &ms) != 1 || ms < 0)
+            return;
+        printf("Race starts in %d.%d s\n", ms / 1000, ms % 1000 / 100);
+        fflush(stdout);
+    } else if ((args = proto_args(line, "START")) != NULL) {
+        round = strtol(args, &rest, 10);
+        if (rest == args || *rest != ' ')
+            return;
+        racing = 1;
+        printf("Round %ld: ", round);
+        print_safe(rest + 1);       /* the sentence, spaces kept */
+    } else if ((args = proto_args(line, "RESULTS")) != NULL) {
+        print_results(args);
+    } else if (proto_args(line, "LOBBY") != NULL) {
+        for (id = 0; id < MAX_PLAYERS; id++)
+            if (gone[id]) {
+                gone[id] = 0;
+                names[id][0] = '\0';
+            }
+        racing = 0;
+        printf("Back in the lobby. Type READY to race again\n");
+        fflush(stdout);
     } else if (proto_args(line, "PONG") == NULL) {
         print_safe(line);
     }

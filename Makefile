@@ -2,8 +2,9 @@ CC     ?= cc
 CFLAGS ?= -std=gnu11 -Wall -Wextra -g -O1
 COMMON  = $(wildcard src/common/*.c)
 HEADERS = $(wildcard src/*/*.h)
-# Short limits, so the timeout tests take seconds.
-FAST    = -DJOIN_LIMIT_MS=500 -DPING_MS=200 -DDEAD_MS=1000
+# Short limits, so the timeout and race tests take seconds.
+FAST    = -DJOIN_LIMIT_MS=500 -DPING_MS=200 -DDEAD_MS=1000 \
+          -DCOUNTDOWN_MS=500 -DRACE_LIMIT_MS=1000 -DRESULTS_MS=500
 
 .PHONY: all test debug todo clean
 
