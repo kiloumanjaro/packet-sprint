@@ -1,5 +1,6 @@
-/* Server: one thread, one poll() loop. Working now (M1): join, ready, leave,
-   and dropping silent connections. Run make todo for what comes next. */
+/* Server: one thread, one poll() loop. Working now (M2): join, ready, leave,
+   dropping silent connections, and running the race phases. Run make todo for what
+   comes next. */
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -31,6 +32,7 @@ typedef struct {
 
 static Conn conns[MAX_CONNS];
 static Race race;
+static const char *next_sentence;  /* picked ahead, so race_tick() can copy it in */
 
 static void conn_flush(Conn *c)
 {
@@ -252,6 +254,51 @@ static void reap(void)
     }
 }
 
+static void send_players(const char *line)
+{
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (is_player(&conns[i]))
+            conn_send(&conns[i], "%s\n", line);
+}
+
+/* Tells every player about the phase race_tick() just entered. */
+static void announce_phase(void)
+{
+    char line[MAX_LINE];
+    int order[MAX_PLAYERS];
+    int n, len;
+
+    switch (race.phase) {
+    case PHASE_COUNTDOWN:
+        snprintf(line, sizeof line, "COUNTDOWN %d", COUNTDOWN_MS);
+        break;
+    case PHASE_RACE:
+        snprintf(line, sizeof line, "START %d %s", race.round, race.sentence);
+        break;
+    case PHASE_RESULTS:
+        n = race_ranking(&race, order);
+        len = snprintf(line, sizeof line, "RESULTS %d", race.round);
+        /* fits: 8 entries of at most "7:2147483647:120000" each */
+        for (int i = 0; i < n; i++) {
+            const Racer *p = &race.racers[order[i]];
+            /* at race_end, not now: the WPM frozen when the race ended */
+            int wpm = race_wpm(&race, order[i], race.race_end);
+
+            if (p->finish_ms > 0)
+                len += snprintf(line + len, sizeof line - len, " %d:%d:%lld",
+                                order[i], wpm, p->finish_ms);
+            else
+                len += snprintf(line + len, sizeof line - len, " %d:%d:-", order[i], wpm);
+        }
+        break;
+    default:
+        snprintf(line, sizeof line, "LOBBY");
+        break;
+    }
+    printf("%s\n", line);
+    send_players(line);
+}
+
 static void expire(void)
 {
     long long now = now_ms();
@@ -265,15 +312,16 @@ static void expire(void)
 static int next_timeout(void)
 {
     long long now = now_ms();
-    int best = -1;
+    int best = race_timeout(&race, now);
 
-    /* TODO(M2): include race_timeout(). */
     for (int i = 0; i < MAX_CONNS; i++) {
         int left;
 
         if (conns[i].fd < 0)
             continue;
-        left = conns[i].deadline > now ? (int)(conns[i].deadline - now) : 0;
+        /* a dead one (killed while announcing) must be reaped now, not at its deadline */
+        left = conns[i].dead ? 0 :
+               conns[i].deadline > now ? (int)(conns[i].deadline - now) : 0;
         if (best < 0 || left < best)
             best = left;
     }
@@ -319,6 +367,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s\n", err);
         return 1;
     }
+    next_sentence = sentences_pick();
     listener = listen_on(port);
     if (listener < 0) {
         perror("listen");
@@ -354,7 +403,13 @@ int main(int argc, char **argv)
                 conn_read(&conns[i]);
         }
         expire();               /* after reading, so data that already arrived counts */
-        reap();
+        reap();                 /* before race_tick(), so a leave counts at once */
+        /* Loop: two changes can be due in one turn, and each is announced in order. */
+        while (race_tick(&race, next_sentence, now_ms())) {
+            announce_phase();
+            if (race.phase == PHASE_RACE)
+                next_sentence = sentences_pick();
+        }
         if (fds[0].revents & POLLIN)
             accept_one(listener);
     }

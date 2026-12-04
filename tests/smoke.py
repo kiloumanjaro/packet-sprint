@@ -40,8 +40,8 @@ class Peer:
         self.s.close()
 
 
-def refused(message, code):
-    p = Peer(message)
+def refused(message, code, port=PORT):
+    p = Peer(message, port)
     p.expect(f"ERROR {code}")
     assert p.line() == "", "server should close after ERROR"
     p.close()
@@ -106,10 +106,23 @@ class Client:
             [os.path.join(ROOT, "build", program), name, "127.0.0.1", str(port)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
-    def expect(self, want):
+    def line(self, want):
         assert select.select([self.p.stdout], [], [], 3)[0], f"no output, wanted {want!r}"
-        got = self.p.stdout.readline().decode().rstrip("\n")
+        return self.p.stdout.readline().decode().rstrip("\n")
+
+    def expect(self, want):
+        got = self.line(want)
         assert got.startswith(want), f"wanted {want!r}, got {got!r}"
+        return got
+
+    def until(self, want):
+        """Skips lines whose order does not matter, such as who joined or is ready."""
+        while not (got := self.line(want)).startswith(want):
+            pass
+        return got
+
+    def type(self, text):
+        self.p.stdin.write(text.encode())
 
 
 def check_client():
@@ -125,6 +138,56 @@ def check_client():
     zed.expect("yan left")
     zed.p.stdin.close()
     assert zed.p.wait(3) == 0
+
+
+def check_race():
+    """On the fast server: countdown 0.5 s, race limit 1 s, results 0.5 s."""
+    with open(os.path.join(ROOT, "data", "sentences.txt")) as f:
+        sentences = f.read().split("\n")
+    amy = Client("client_fast", "amy", FAST_PORT)
+    amy.until("amy joined")
+    bob = Client("client_fast", "bob", FAST_PORT)
+    bob.until("bob joined")
+    amy.expect("bob joined")
+
+    for c in (amy, bob):
+        c.type("READY\n")
+    for c in (amy, bob):
+        c.until("Race starts in 0.5 s")
+    starts = [c.expect("Round 1: ") for c in (amy, bob)]
+    began = time.monotonic()
+    assert starts[0] == starts[1], starts
+    assert starts[0][len("Round 1: "):] in sentences, "sentence changed on the way"
+    refused("JOIN 1 cat\n", "RACE_IN_PROGRESS", FAST_PORT)
+    for c in (amy, bob):            # nobody can type yet (M3), so nobody finishes
+        c.expect("Round 1 results: 1. amy 0 wpm did not finish, 2. bob 0 wpm did not finish")
+    assert time.monotonic() - began > 0.5, "results before the time limit"
+    for c in (amy, bob):
+        c.expect("Back in the lobby")
+        c.type("READY\n")
+
+    for c in (amy, bob):
+        c.until("Round 2: ")
+    bob.p.send_signal(signal.SIGINT)    # leaves mid-race: the race goes on
+    amy.expect("bob left")
+    amy.expect("Round 2 results: 1. amy 0 wpm did not finish, 2. bob 0 wpm did not finish")
+    amy.expect("Back in the lobby")
+
+    cy = Client("client_fast", "cy", FAST_PORT)
+    amy.expect("cy joined")
+    cy.until("cy joined")
+    for c in (amy, cy):
+        c.type("READY\n")
+    for c in (amy, cy):
+        c.until("Race starts in")
+    cy.p.send_signal(signal.SIGINT)     # leaves during the countdown: back to LOBBY at once
+    amy.expect("cy left")
+    amy.expect("Back in the lobby")
+
+    amy.p.stdin.close()
+    assert amy.p.wait(3) == 0
+    bob.p.wait(3)
+    cy.p.wait(3)
 
 
 def check_timeouts(server):
@@ -165,6 +228,8 @@ try:
     check_server()
     time.sleep(0.2)                     # let the server notice everyone left
     check_client()
+    check_race()
+    time.sleep(0.2)                     # let the fast server notice everyone left
     check_timeouts(servers[1])
     assert all(s.poll() is None for s in servers), "a server died"
 finally:
