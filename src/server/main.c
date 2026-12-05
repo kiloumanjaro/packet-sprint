@@ -1,6 +1,6 @@
-/* Server: one thread, one poll() loop. Working now (M2): join, ready, leave,
-   dropping silent connections, and running the race phases. Run make todo for what
-   comes next. */
+/* Server: one thread, one poll() loop. Working now (M3): join, ready, leave,
+   dropping silent connections, running the race phases, scoring KEYS and sending
+   STANDINGS. Run make todo for what comes next. */
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -33,6 +33,8 @@ typedef struct {
 static Conn conns[MAX_CONNS];
 static Race race;
 static const char *next_sentence;  /* picked ahead, so race_tick() can copy it in */
+static long long standings_due;    /* next STANDINGS time, meaningful only in RACE */
+static int standings_seq;
 
 static void conn_flush(Conn *c)
 {
@@ -186,7 +188,8 @@ static void handle_line(Conn *c, const char *line)
         conn_send(c, "PONG\n");
     else if (proto_args(line, "READY") != NULL)
         handle_ready(c);
-    /* TODO(M3): KEYS. */
+    else if ((args = proto_args(line, "KEYS")) != NULL)
+        race_keys(&race, c->id, args, now_ms());
     else
         conn_fail(c, "BAD_MESSAGE");
 }
@@ -299,6 +302,35 @@ static void announce_phase(void)
     send_players(line);
 }
 
+/* Writes the STANDINGS line, no newline and no sending: #14 sends the same text
+   over UDP. */
+static void standings_text(char *buf, int size, long long now)
+{
+    /* fits in MAX_LINE: 8 entries of at most " 7:200:99999:r" after the header */
+    int len = snprintf(buf, size, "STANDINGS %d %d", race.round, standings_seq);
+
+    for (int id = 0; id < MAX_PLAYERS; id++) {
+        const Racer *p = &race.racers[id];
+
+        if (!p->in_use)
+            continue;
+        len += snprintf(buf + len, size - len, " %d:%d:%d:%c",
+                        id, p->typed.correct, race_wpm(&race, id, now),
+                        p->finish_ms > 0 ? 'f' : p->left ? 'l' : 'r');
+    }
+}
+
+static void send_standings(void)
+{
+    char line[MAX_LINE];
+    long long now = now_ms();
+
+    standings_seq++;
+    standings_text(line, sizeof line, now);
+    send_players(line);         /* never printed: stdout could fill and block */
+    standings_due = now + TICK_MS;
+}
+
 static void expire(void)
 {
     long long now = now_ms();
@@ -314,6 +346,12 @@ static int next_timeout(void)
     long long now = now_ms();
     int best = race_timeout(&race, now);
 
+    if (race.phase == PHASE_RACE) {
+        int left = standings_due > now ? (int)(standings_due - now) : 0;
+
+        if (best < 0 || left < best)
+            best = left;
+    }
     for (int i = 0; i < MAX_CONNS; i++) {
         int left;
 
@@ -407,9 +445,14 @@ int main(int argc, char **argv)
         /* Loop: two changes can be due in one turn, and each is announced in order. */
         while (race_tick(&race, next_sentence, now_ms())) {
             announce_phase();
-            if (race.phase == PHASE_RACE)
+            if (race.phase == PHASE_RACE) {
                 next_sentence = sentences_pick();
+                standings_due = race.race_start + TICK_MS;
+                standings_seq = 0;      /* the round's first STANDINGS has seq 1 */
+            }
         }
+        if (race.phase == PHASE_RACE && now_ms() >= standings_due)
+            send_standings();
         if (fds[0].revents & POLLIN)
             accept_one(listener);
     }

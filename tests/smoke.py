@@ -140,6 +140,64 @@ def check_client():
     assert zed.p.wait(3) == 0
 
 
+def check_keys_race():
+    """A full race on the normal server: 3 s countdown, typed KEYS, 8 s results."""
+    time.sleep(0.2)                     # let the server notice everyone left
+    ana = Peer("JOIN 1 ana\n")
+    ana.expect("WELCOME 0 ")
+    ana.expect("PLAYER 0 0 ana")
+    ana.send("KEYS x\nPING\n")          # KEYS in LOBBY is ignored, not an error
+    ana.expect("PONG")
+    ben = Peer("JOIN 1 ben\n")
+    ben.expect("WELCOME 1 ")
+
+    ana.send("READY\n")
+    ben.send("READY\n")
+    sentence = None
+    for p in (ana, ben):
+        p.s.settimeout(5)               # START comes 3 s after COUNTDOWN
+        while not (got := p.line()).startswith("START 1 "):
+            pass
+        sentence = got[len("START 1 "):]
+
+    # ana types the sentence in thirds and finishes first. ben types a wrong key,
+    # backspaces it (byte 8), and finishes a step later, which ends the race.
+    third = len(sentence) // 3
+    wrong = "~" if sentence[third] != "~" else "!"
+    time.sleep(0.15)
+    ana.send(f"KEYS {sentence[:third]}\n")
+    ben.send(f"KEYS {sentence[:third]}\nKEYS {wrong}\n")
+    time.sleep(0.15)
+    ana.send(f"KEYS {sentence[third:2 * third]}\n")
+    ben.send(f"KEYS {chr(8)}\n")
+    time.sleep(0.15)
+    ana.send(f"KEYS {sentence[2 * third:]}\n")
+    time.sleep(0.15)
+    ben.send(f"KEYS {sentence[third:]}\n")
+
+    seqs, correct, ana_finished = [], {"0": [], "1": []}, False
+    while not (got := ana.line()).startswith("RESULTS"):
+        assert got.startswith("STANDINGS 1 "), got
+        parts = got.split(" ")
+        seqs.append(int(parts[2]))
+        for entry in parts[3:]:
+            pid, chars, wpm, state = entry.split(":")
+            correct[pid].append(int(chars))
+            ana_finished |= pid == "0" and state == "f"
+    assert seqs == list(range(1, len(seqs) + 1)), seqs
+    for history in correct.values():
+        assert history == sorted(history) and history[-1] > 0, correct
+    assert correct["0"][-1] == len(sentence) and ana_finished
+
+    pid, wpm, took = got.split(" ")[2].split(":")   # the winner's entry
+    assert pid == "0" and int(wpm) > 0 and took != "-", got
+    for p in (ana, ben):
+        p.s.settimeout(10)              # LOBBY comes 8 s after RESULTS
+        while not (got := p.line()).startswith("LOBBY"):
+            assert got.startswith(("STANDINGS", "RESULTS", "PONG")), got
+        p.close()
+
+
 def check_race():
     """On the fast server: countdown 0.5 s, race limit 1 s, results 0.5 s."""
     with open(os.path.join(ROOT, "data", "sentences.txt")) as f:
@@ -228,6 +286,7 @@ try:
     check_server()
     time.sleep(0.2)                     # let the server notice everyone left
     check_client()
+    check_keys_race()
     check_race()
     time.sleep(0.2)                     # let the fast server notice everyone left
     check_timeouts(servers[1])
