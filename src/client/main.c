@@ -148,6 +148,8 @@ static void handle_line(const char *line)
         racing = 0;
         printf("Back in the lobby. Type READY to race again\n");
         fflush(stdout);
+    } else if (proto_args(line, "STANDINGS") != NULL) {
+        /* arrive 10 times a second; #8 draws them */
     } else if (proto_args(line, "PONG") == NULL) {
         print_safe(line);
     }
