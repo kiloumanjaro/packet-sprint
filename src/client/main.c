@@ -1,6 +1,7 @@
-/* Client. Working now (M2): joins, shows who joins, is ready or leaves, shows the
-   countdown, the sentence and the results, and keeps the connection alive. Each line
-   you type is sent as a raw message (try READY).
+/* Client. Working now (M3): joins, shows who joins, is ready or leaves, shows the
+   countdown, the sentence and the results, and keeps the connection alive. In the
+   lobby each line you type is sent as a raw message (try READY). During a race the
+   terminal goes raw and every key is sent at once as KEYS.
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
@@ -15,13 +16,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "client/term.h"
 #include "common/config.h"
 #include "common/net.h"
 #include "common/protocol.h"
+#include "common/typing.h"
 
 static char names[MAX_PLAYERS][MAX_NAME + 1];   /* empty = nobody has that id */
 static int gone[MAX_PLAYERS];   /* left mid-race: name kept for RESULTS, cleared at LOBBY */
 static int racing;              /* between START and LOBBY */
+
+static LineBuf from_keyboard;   /* file scope: START throws away a half-typed line */
+static char sentence[MAX_SENTENCE + 1];
+static Typed typed;             /* must see exactly the bytes sent in KEYS */
+static int raw_mode;            /* raw keys during a race; 0 = line mode */
 
 static int connect_to(const char *host, const char *port)
 {
@@ -68,6 +76,61 @@ static void print_safe(const char *s)
         putchar(*s >= ' ' && *s <= '~' ? *s : '?');
     putchar('\n');
     fflush(stdout);
+}
+
+/* One batch of raw keys: read what is waiting, filter, apply to the local Typed,
+   echo what changed, and send everything kept as one KEYS message.
+   Returns 0, 1 on stdin closed, -1 on a send error.
+   shortcut: an escape sequence split across two reads leaks its tail as keys;
+   upgrade to a filter that keeps state between reads if arrows ever misfire in play. */
+static int race_keys(int sock)
+{
+    char in[64], kept[64], msg[72];
+    int i = 0, n = 0, j, was_done = typed_done(&typed, sentence);
+    ssize_t r = read(STDIN_FILENO, in, sizeof in);
+
+    if (r < 0)
+        return errno == EINTR ? 0 : -1;
+    if (r == 0)
+        return 1;
+    while (i < (int)r) {
+        unsigned char b = (unsigned char)in[i++];
+
+        if (b == 27) {              /* ESC [ A and friends: drop the whole sequence */
+            if (i < (int)r && (in[i] == '[' || in[i] == 'O')) {
+                for (i++; i < (int)r && (unsigned char)in[i] < '@'; i++)
+                    ;               /* parameter bytes, as in ESC [ 1 ; 5 C */
+                if (i < (int)r)
+                    i++;            /* the final byte */
+            } else if (i < (int)r) {
+                i++;                /* Alt-key: ESC then one byte */
+            }
+        } else if (b == 127 || b == 8) {
+            kept[n++] = KEY_BACKSPACE;
+        } else if (b >= ' ' && b <= '~') {
+            kept[n++] = (char)b;
+        }
+    }
+    if (n == 0 || was_done)         /* finished players send no more KEYS */
+        return 0;
+    for (j = 0; j < n; j++) {
+        Typed before = typed;
+
+        typed_key(&typed, sentence, kept[j]);
+        if (typed.correct == before.correct && typed.wrong == before.wrong)
+            continue;               /* ignored key: the server ignores it too */
+        if (kept[j] == KEY_BACKSPACE)
+            fputs("\b \b", stdout);
+        else
+            putchar(kept[j]);       /* wrong keys show too, until backspaced */
+    }
+    if (typed_done(&typed, sentence))
+        printf("\nFinished, waiting for the others\n");
+    fflush(stdout);
+    memcpy(msg, "KEYS ", 5);        /* fits: 5 + 64 + 1 <= sizeof msg */
+    memcpy(msg + 5, kept, (size_t)n);
+    msg[5 + n] = '\n';
+    return send_all(sock, msg, (size_t)n + 6);
 }
 
 /* "1 0:62:11400 1:0:-" becomes "Round 1 results: 1. ana 62 wpm 11.4 s, 2. ben 0 wpm
@@ -135,11 +198,25 @@ static void handle_line(const char *line)
         if (rest == args || *rest != ' ')
             return;
         racing = 1;
+        snprintf(sentence, sizeof sentence, "%s", rest + 1);
+        memset(&typed, 0, sizeof typed);
+        from_keyboard.len = 0;
+        raw_mode = term_raw() == 0;     /* -1: stdin is a pipe, stay in line mode */
         printf("Round %ld: ", round);
         print_safe(rest + 1);       /* the sentence, spaces kept */
     } else if ((args = proto_args(line, "RESULTS")) != NULL) {
+        if (raw_mode) {
+            raw_mode = 0;
+            term_restore();         /* READY needs line mode back in the lobby */
+            if (!typed_done(&typed, sentence))
+                putchar('\n');      /* end the half-typed echo line */
+        }
         print_results(args);
     } else if (proto_args(line, "LOBBY") != NULL) {
+        if (raw_mode) {             /* LOBBY without RESULTS: restore anyway */
+            raw_mode = 0;
+            term_restore();
+        }
         for (id = 0; id < MAX_PLAYERS; id++)
             if (gone[id]) {
                 gone[id] = 0;
@@ -157,7 +234,7 @@ static void handle_line(const char *line)
 
 int main(int argc, char **argv)
 {
-    static LineBuf from_server, from_keyboard;
+    static LineBuf from_server;
     char line[MAX_LINE], msg[MAX_LINE + 1], default_port[8];
     const char *host = argc > 2 ? argv[2] : "127.0.0.1";    /* TODO(M4): discovery */
     const char *port = argc > 3 ? argv[3] : default_port;
@@ -220,17 +297,26 @@ int main(int argc, char **argv)
             }
         }
         if (FD_ISSET(STDIN_FILENO, &fds)) {
-            /* TODO(M3): raw mode and KEYS replace this block. */
-            got = linebuf_read(&from_keyboard, STDIN_FILENO);
-            while ((more = linebuf_next(&from_keyboard, line)) == 1) {
-                n = snprintf(msg, sizeof msg, "%s\n", line);
-                if (send_all(sock, msg, (size_t)n) < 0) {
+            if (raw_mode) {
+                got = race_keys(sock);
+                if (got < 0) {
                     perror("send");
                     return 1;
                 }
+                if (got > 0)
+                    return 0;
+            } else {
+                got = linebuf_read(&from_keyboard, STDIN_FILENO);
+                while ((more = linebuf_next(&from_keyboard, line)) == 1) {
+                    n = snprintf(msg, sizeof msg, "%s\n", line);
+                    if (send_all(sock, msg, (size_t)n) < 0) {
+                        perror("send");
+                        return 1;
+                    }
+                }
+                if (got == 0 || got == -2 || more < 0)
+                    return 0;
             }
-            if (got == 0 || got == -2 || more < 0)
-                return 0;
         }
 
         if (now_ms() - last_heard >= DEAD_MS) {

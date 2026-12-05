@@ -1,5 +1,6 @@
 """Starts the real server and talks to it over TCP. Run with: make test"""
 import os
+import pty
 import select
 import signal
 import socket
@@ -101,10 +102,10 @@ def check_server():
 
 
 class Client:
-    def __init__(self, program, name, port):
+    def __init__(self, program, name, port, stdin=subprocess.PIPE):
         self.p = subprocess.Popen(
             [os.path.join(ROOT, "build", program), name, "127.0.0.1", str(port)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
     def line(self, want):
         assert select.select([self.p.stdout], [], [], 3)[0], f"no output, wanted {want!r}"
@@ -248,6 +249,43 @@ def check_race():
     cy.p.wait(3)
 
 
+def check_pty_race():
+    """A real terminal on stdin: raw mode during the race, keystrokes become KEYS."""
+    time.sleep(0.2)                     # let the fast server notice everyone left
+    master, slave = pty.openpty()
+    pat = Client("client_fast", "pat", FAST_PORT, stdin=slave)
+    os.close(slave)
+    pat.until("pat joined")
+    mia = Client("client_fast", "mia", FAST_PORT)
+    mia.until("mia joined")
+    pat.expect("mia joined")
+
+    os.write(master, b"READY\n")        # line mode still works on a terminal
+    mia.type("READY\n")
+    round_, _, sentence = pat.until("Round ")[len("Round "):].partition(": ")
+
+    third = len(sentence) // 3
+    wrong = b"~" if sentence[third] != "~" else b"!"
+    os.write(master, sentence[:third].encode() + wrong)
+    time.sleep(0.05)                    # keep each special key in its own read()
+    os.write(master, b"\x7f")           # Backspace as terminals send it: byte 127
+    time.sleep(0.05)
+    os.write(master, b"\x1b[A")         # Up arrow: the whole sequence is dropped
+    time.sleep(0.05)
+    os.write(master, sentence[third:].encode())
+
+    pat.until("Finished, waiting for the others")
+    want = f"Round {round_} results: "    # the round counter keeps counting up
+    got = pat.until(want)
+    first = got[len(want):].split(",")[0]
+    assert first.startswith("1. pat") and first.endswith(" s"), got
+    pat.until("Back in the lobby")      # terminal is line mode again here
+    os.close(master)                    # EOF: the client exits as with a pipe
+    assert pat.p.wait(3) == 0
+    mia.p.stdin.close()
+    mia.p.wait(3)
+
+
 def check_timeouts(server):
     lurker = Peer("", FAST_PORT)        # never joins
     start = time.monotonic()
@@ -288,6 +326,7 @@ try:
     check_client()
     check_keys_race()
     check_race()
+    check_pty_race()
     time.sleep(0.2)                     # let the fast server notice everyone left
     check_timeouts(servers[1])
     assert all(s.poll() is None for s in servers), "a server died"
