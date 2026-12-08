@@ -201,7 +201,7 @@ problem cannot leave us without a demo. We are 3 people with about 2 weeks.
 | M1 | Lobby: READY, notices, PING and JOIN timeouts, client PING | Two clients see each other become ready. A silent one is dropped | Done | |
 | M2 | Race engine: phases, countdown, START, time limit, results | `tests/test_race.c` plays a full race with a fake clock | 3 to 4 days | ____ |
 | M3 | Typing: raw mode, KEYS, standings over TCP | Two people can race to the end, with plain output | 3 to 4 days | ____ |
-| M4 | UDP: discovery, HELLO, standings, `--tcp` | Standings arrive by UDP, and still arrive with UDP blocked | 3 to 4 days | ____ |
+| M4 | UDP: discovery, HELLO, standings, `--tcp` | Standings arrive by UDP, and still arrive with UDP blocked | 3 to 4 days | togi |
 | M5 | Screens: lobby, countdown, race, results | A new player understands it without help | 3 to 4 days | ____ |
 | M6 | Two-laptop test on demo Wi-Fi, fixes, rehearsal | Section 8 passes | 2 days | ____ |
 

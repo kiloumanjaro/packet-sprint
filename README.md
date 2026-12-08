@@ -3,8 +3,8 @@
 A multiplayer typing race for the terminal, in C. One server, 2 to 8 players, TCP and UDP.
 CMSC 137 course project.
 
-**Right now (M1):** players can join, become ready, see each other and leave. A silent player is
-dropped. No race yet. The next work is M2, M3 and M4 in [PLAN.md](PLAN.md#7-milestones).
+**Right now (M4):** players can discover a local server and race. Live standings travel over UDP
+with TCP fallback; the standings display is part of M5 in [PLAN.md](PLAN.md#7-milestones).
 
 ## Run it
 
@@ -18,9 +18,11 @@ make test               # build everything and run the tests
 ./build/client ben      # terminal 3
 ```
 
-Type `READY` and press Enter in one client, and both show it.
+Type `READY` and press Enter in both clients to start a race.
 
-From another computer on the same network: `./build/client ben <server address>`.
+Without a host, the client looks for a server on the local network or this machine. If discovery
+fails, connect directly: `./build/client ben <server address>`. To bypass UDP entirely, use
+`./build/client --tcp ben <server address>`.
 
 ## New here? Read in this order (about 25 minutes)
 
@@ -38,15 +40,18 @@ Then run `make todo` and pick a milestone that has no owner.
 src/common/     used by both programs
   config.h      every limit and timer
   net           turns a TCP byte stream into lines, clock, socket options
+  datagram      reads and validates the framing of UDP messages
   protocol      splits messages, checks names
   typing        the rule for correct and wrong keys
 src/server/
   main.c        sockets and the poll() loop
   race          game rules, no sockets           (lobby done, rest M2)
-  udp           discovery and live standings     (M4)
+  udp           UDP socket and datagram sending
 src/client/
   main.c        connection and the select() loop
-  term          raw keyboard mode                (M3)
+  term          raw keyboard mode
+  udp           discovery and HELLO
+  standings     latest valid snapshot from TCP or UDP
 data/           the sentences
 tests/          unit tests, and a test against the real server
 ```

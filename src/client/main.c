@@ -1,11 +1,12 @@
-/* Client. Working now (M3): joins, shows who joins, is ready or leaves, shows the
-   countdown, the sentence and the results, and keeps the connection alive. In the
+/* Client: discovers a server, joins, receives standings and shows the lobby,
+   countdown, sentence and results. In the
    lobby each line you type is sent as a raw message (try READY). During a race the
    terminal goes raw and every key is sent at once as KEYS.
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
@@ -16,8 +17,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "client/standings.h"
 #include "client/term.h"
+#include "client/udp.h"
 #include "common/config.h"
+#include "common/datagram.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/typing.h"
@@ -25,6 +29,10 @@
 static char names[MAX_PLAYERS][MAX_NAME + 1];   /* empty = nobody has that id */
 static int gone[MAX_PLAYERS];   /* left mid-race: name kept for RESULTS, cleared at LOBBY */
 static int racing;              /* between START and LOBBY */
+static int active_round;        /* accepts standings between START and RESULTS */
+static Standings standings;
+static int player_id = -1;
+static unsigned long long token;
 
 static LineBuf from_keyboard;   /* file scope: START throws away a half-typed line */
 static char sentence[MAX_SENTENCE + 1];
@@ -163,11 +171,17 @@ static void print_results(const char *args)
 static void handle_line(const char *line)
 {
     const char *args;
-    char name[MAX_NAME + 2], *rest;
-    int id, ready, ms;
-    long round;
+    char name[MAX_NAME + 2];
+    int id, ready, ms, round;
 
-    if ((args = proto_args(line, "PLAYER")) != NULL) {
+    if ((args = proto_args(line, "WELCOME")) != NULL) {
+        id = proto_uint(&args);
+        if (player_id >= 0 || id < 0 || id >= MAX_PLAYERS || *args != ' ' ||
+            proto_token(args + 1, &token) < 0)
+            return;
+        player_id = id;
+        print_safe(line);
+    } else if ((args = proto_args(line, "PLAYER")) != NULL) {
         if (sscanf(args, "%d %d %13s", &id, &ready, name) != 3 ||   /* 13 = MAX_NAME + 1 */
             id < 0 || id >= MAX_PLAYERS || ready < 0 || ready > 1 || !name_valid(name))
             return;
@@ -194,17 +208,21 @@ static void handle_line(const char *line)
         printf("Race starts in %d.%d s\n", ms / 1000, ms % 1000 / 100);
         fflush(stdout);
     } else if ((args = proto_args(line, "START")) != NULL) {
-        round = strtol(args, &rest, 10);
-        if (rest == args || *rest != ' ')
+        round = proto_uint(&args);
+        if (round <= 0 || *args != ' ')
             return;
+        args++;
+        active_round = round;
+        standings = (Standings){0};
         racing = 1;
-        snprintf(sentence, sizeof sentence, "%s", rest + 1);
+        snprintf(sentence, sizeof sentence, "%s", args);
         memset(&typed, 0, sizeof typed);
         from_keyboard.len = 0;
         raw_mode = term_raw() == 0;     /* -1: stdin is a pipe, stay in line mode */
-        printf("Round %ld: ", round);
-        print_safe(rest + 1);       /* the sentence, spaces kept */
+        printf("Round %d: ", round);
+        print_safe(args);           /* the sentence, spaces kept */
     } else if ((args = proto_args(line, "RESULTS")) != NULL) {
+        active_round = 0;
         if (raw_mode) {
             raw_mode = 0;
             term_restore();         /* READY needs line mode back in the lobby */
@@ -213,6 +231,7 @@ static void handle_line(const char *line)
         }
         print_results(args);
     } else if (proto_args(line, "LOBBY") != NULL) {
+        active_round = 0;
         if (raw_mode) {             /* LOBBY without RESULTS: restore anyway */
             raw_mode = 0;
             term_restore();
@@ -225,27 +244,67 @@ static void handle_line(const char *line)
         racing = 0;
         printf("Back in the lobby. Type READY to race again\n");
         fflush(stdout);
-    } else if (proto_args(line, "STANDINGS") != NULL) {
-        /* arrive 10 times a second; #8 draws them */
+    } else if ((args = proto_args(line, "STANDINGS")) != NULL) {
+        standings_update(&standings, active_round, args);
     } else if (proto_args(line, "PONG") == NULL) {
         print_safe(line);
+    }
+}
+
+static void read_udp(int fd)
+{
+    for (int i = 0; i < UDP_BATCH; i++) {
+        char text[MAX_LINE + 1];
+        const char *args;
+        int got = datagram_read(fd, text, NULL);
+
+        if (got < 0)
+            break;
+        if (got == 1 && (args = proto_args(text, "STANDINGS")) != NULL)
+            standings_update(&standings, active_round, args);
     }
 }
 
 int main(int argc, char **argv)
 {
     static LineBuf from_server;
-    char line[MAX_LINE], msg[MAX_LINE + 1], default_port[8];
-    const char *host = argc > 2 ? argv[2] : "127.0.0.1";    /* TODO(M4): discovery */
-    const char *port = argc > 3 ? argv[3] : default_port;
-    long long last_heard, next_ping;
-    int sock, got, n, more;
+    char line[MAX_LINE], msg[MAX_LINE + 1], port_text[8], host_text[INET_ADDRSTRLEN];
+    const char *pos[3], *host, *port;
+    long long last_heard, next_ping, next_hello = 0;
+    int sock, udp = -1, got, n, more, nfds;
+    int count = 0, tcp_only = 0, options = 1;
 
-    snprintf(default_port, sizeof default_port, "%d", DEFAULT_PORT);
-    if (argc < 2 || argc > 4 || !name_valid(argv[1])) {
-        fprintf(stderr, "usage: %s name [host] [port]\n"
+    for (int i = 1; i < argc; i++) {
+        if (options && strcmp(argv[i], "--") == 0)
+            options = 0;
+        else if (options && strcmp(argv[i], "--tcp") == 0)
+            tcp_only = 1;
+        else if (count < 3)
+            pos[count++] = argv[i];
+        else {
+            count = -1;
+            break;
+        }
+    }
+    if (count < 1 || !name_valid(pos[0])) {
+        fprintf(stderr, "usage: %s [--tcp] name [host] [port]\n"
                         "name: 1 to %d letters, digits, _ or -\n", argv[0], MAX_NAME);
         return 1;
+    }
+    snprintf(port_text, sizeof port_text, "%d", DEFAULT_PORT);
+    host = count > 1 ? pos[1] : "127.0.0.1";
+    port = count > 2 ? pos[2] : port_text;
+    if (count == 1 && !tcp_only) {
+        struct sockaddr_in peer;
+
+        if (udp_discover(DEFAULT_PORT, &peer) < 0 ||
+            !inet_ntop(AF_INET, &peer.sin_addr, host_text, sizeof host_text)) {
+            fprintf(stderr, "no server found; try %s %s <server-address> [port]\n",
+                    argv[0], pos[0]);
+            return 1;
+        }
+        host = host_text;
+        snprintf(port_text, sizeof port_text, "%u", (unsigned)ntohs(peer.sin_port));
     }
     signal(SIGPIPE, SIG_IGN);
     sock = connect_to(host, port);
@@ -253,8 +312,20 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot connect to %s port %s\n", host, port);
         return 1;
     }
+    if (sock >= FD_SETSIZE) {
+        fprintf(stderr, "TCP socket out of select() range\n");
+        return 1;
+    }
     set_nodelay(sock);
-    n = snprintf(msg, sizeof msg, "JOIN %d %s\n", PROTO_VERSION, argv[1]);
+    if (!tcp_only) {
+        udp = udp_connect(sock);
+        if (udp >= FD_SETSIZE) {
+            close(udp);
+            udp = -1;
+        }
+    }
+    nfds = (udp > sock ? udp : sock) + 1;
+    n = snprintf(msg, sizeof msg, "JOIN %d %s\n", PROTO_VERSION, pos[0]);
     if (send_all(sock, msg, (size_t)n) < 0) {
         perror("send");
         return 1;
@@ -269,6 +340,8 @@ int main(int argc, char **argv)
 
         if (last_heard + DEAD_MS < wait)
             wait = last_heard + DEAD_MS;
+        if (udp >= 0 && player_id >= 0 && next_hello < wait)
+            wait = next_hello;
         wait -= now_ms();
         if (wait < 0)
             wait = 0;
@@ -278,7 +351,9 @@ int main(int argc, char **argv)
         FD_ZERO(&fds);
         FD_SET(STDIN_FILENO, &fds);
         FD_SET(sock, &fds);
-        if (select(sock + 1, &fds, NULL, NULL, &tv) < 0) {
+        if (udp >= 0)
+            FD_SET(udp, &fds);
+        if (select(nfds, &fds, NULL, NULL, &tv) < 0) {
             if (errno == EINTR)
                 continue;
             perror("select");
@@ -296,6 +371,8 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
+        if (udp >= 0 && FD_ISSET(udp, &fds))
+            read_udp(udp);
         if (FD_ISSET(STDIN_FILENO, &fds)) {
             if (raw_mode) {
                 got = race_keys(sock);
@@ -329,6 +406,10 @@ int main(int argc, char **argv)
                 return 1;
             }
             next_ping = now_ms() + PING_MS;
+        }
+        if (udp >= 0 && player_id >= 0 && now_ms() >= next_hello) {
+            udp_hello(udp, player_id, token);
+            next_hello = now_ms() + HELLO_MS;
         }
     }
 }
