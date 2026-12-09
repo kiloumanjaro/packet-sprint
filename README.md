@@ -52,7 +52,7 @@ src/client/
   main.c        connection and the select() loop
   term          raw keyboard mode
   udp           discovery and HELLO
-  standings     latest valid snapshot from TCP or UDP
+  ui            the screens                      (race done, the rest #15)
 data/           the sentences
 tests/          unit tests, and a test against the real server
 ```
