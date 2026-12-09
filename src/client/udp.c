@@ -76,23 +76,35 @@ int udp_discover(int port, struct sockaddr_in *peer)
     return found;
 }
 
-int udp_connect(int tcp)
+/* The server's address as the TCP connection sees it. Its STANDINGS may come from another
+   of its addresses (a laptop on Wi-Fi and Ethernet), so the socket is not connected:
+   datagrams are accepted from any address, but only from the server's port. */
+static struct sockaddr_in server;
+
+int udp_open(int tcp)
 {
-    struct sockaddr_in peer;
-    socklen_t len = sizeof peer;
+    socklen_t len = sizeof server;
     int fd;
 
-    if (getpeername(tcp, (struct sockaddr *)&peer, &len) < 0)
+    if (getpeername(tcp, (struct sockaddr *)&server, &len) < 0 ||
+        server.sin_family != AF_INET)
         return -1;
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0)
         return -1;
-    /* A connected UDP socket only receives datagrams from this server. */
-    if (set_nonblocking(fd) < 0 || connect(fd, (const struct sockaddr *)&peer, len) < 0) {
+    if (set_nonblocking(fd) < 0) {
         close(fd);
         return -1;
     }
     return fd;
+}
+
+int udp_read(int fd, char text[MAX_LINE + 1])
+{
+    struct sockaddr_in from;
+    int got = datagram_read(fd, text, &from);
+
+    return got == 1 && from.sin_port != server.sin_port ? 0 : got;
 }
 
 void udp_hello(int fd, int id, unsigned long long token)
@@ -100,5 +112,5 @@ void udp_hello(int fd, int id, unsigned long long token)
     char text[MAX_LINE];
     int n = snprintf(text, sizeof text, "HELLO %d %016llx", id, token);
 
-    send(fd, text, n, 0);
+    sendto(fd, text, (size_t)n, 0, (const struct sockaddr *)&server, sizeof server);
 }

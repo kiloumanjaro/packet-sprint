@@ -352,7 +352,7 @@ def check_udp_standings():
             text = udp.recv(512).decode("ascii")
             verb, round_, seq, *entries = text.split()
             assert verb == "STANDINGS" and text == text.strip(), text
-            assert entries == [f"{ana_id}:0:0:r", f"{ben_id}:0:0:r"], text
+            assert sorted(entries) == sorted([f"{ana_id}:0:0:r", f"{ben_id}:0:0:r"]), text  # ids follow join timing
 
             while (got := ben.until(f"STANDINGS {round_} ")) != text:
                 assert int(got.split()[2]) < int(seq), (got, text)

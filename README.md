@@ -20,8 +20,9 @@ make test               # build everything and run the tests
 
 Type `READY` and press Enter in both clients to start a race.
 
-Without a host, the client looks for a server on the local network or this machine. If discovery
-fails, connect directly: `./build/client ben <server address>`. To bypass UDP entirely, use
+Without a host, the client looks for a server on the local network or this machine. If no server
+answers, it tries this machine over TCP. To reach another machine anyway, connect directly:
+`./build/client ben <server address>`. To bypass UDP entirely, use
 `./build/client --tcp ben <server address>`.
 
 ## New here? Read in this order (about 25 minutes)
