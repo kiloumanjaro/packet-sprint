@@ -5,14 +5,8 @@
    and the lobby, countdown and results screens (#15). */
 
 #include "common/config.h"
+#include "common/protocol.h"
 #include "common/typing.h"
-
-/* One player's line of the latest STANDINGS. */
-typedef struct {
-    int correct;
-    int wpm;
-    char state;                         /* 0 = no entry yet, r racing, f finished, l left */
-} Progress;
 
 /* Everything the race screen shows. The screen keeps no game state of its own. */
 typedef struct {

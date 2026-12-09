@@ -1,6 +1,7 @@
 /* The race screen as text: every line fits the width, and the hard cases from #8
    (8 players, 200 characters, 12-letter names, mistakes) all show. */
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

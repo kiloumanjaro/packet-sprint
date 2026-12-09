@@ -64,11 +64,43 @@ static void test_typing(void)
     assert(t.wrong == MAX_WRONG);
 }
 
+static void test_standings(void)
+{
+    const char *bad[] = {
+        "2 3 0:5:40:x", "2 3 0:5:40:rr", "2 3 0:5:40:r ", "2 3  0:5:40:r", "2 3 0:5::r",
+        "2 3 8:5:40:r", "2 3 0:201:40:r", "2 3 0:5:1234567890:r", "2 3 0:5:40:r 0:6:40:r",
+        "02 3 0:5:40:r", "2 03 0:5:40:r", "2 3 00:5:40:r", "2 3 -1:5:40:r", "2", "2 ", "",
+    };
+    Standings s = {0};
+
+    assert(!standings_take(&s, "1 1 0:1:2:r"));         /* before any START */
+    standings_start(&s, 2);
+    assert(standings_take(&s, "2 1 0:5:40:r 1:0:0:f"));
+    assert(s.seq == 1 && s.players[0].correct == 5 && s.players[0].wpm == 40);
+    assert(s.players[1].state == 'f' && s.players[2].state == 0);
+    assert(!standings_take(&s, "2 1 0:6:40:r"));        /* equal seq */
+    assert(!standings_take(&s, "2 0 0:6:40:r"));        /* older seq */
+    assert(!standings_take(&s, "1 9 0:6:40:r"));        /* another round */
+    assert(!standings_take(&s, "3 9 0:6:40:r"));
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        assert(!standings_take(&s, bad[i]));
+    assert(s.seq == 1 && s.players[0].correct == 5);    /* nothing bad got in */
+    assert(standings_take(&s, "2 2 0:0:0:l"));          /* zeros are fine */
+    assert(standings_take(&s, "2 3"));                  /* and so is nobody */
+    assert(s.players[0].state == 0);
+
+    s.racing = 0;                                       /* RESULTS */
+    assert(!standings_take(&s, "2 9 0:6:40:r"));        /* late, though newer */
+    standings_start(&s, 3);
+    assert(standings_take(&s, "3 1 0:1:2:r") && s.seq == 1);   /* seq starts again */
+}
+
 int main(void)
 {
     test_linebuf();
     test_protocol();
     test_typing();
+    test_standings();
     printf("test_common: ok\n");
     return 0;
 }

@@ -35,9 +35,7 @@ static int raw_mode;            /* raw keys during a race; 0 = line mode */
 static char wrong_keys[MAX_WRONG];  /* what typed.wrong counts, for the screen */
 
 static int player_id = -1;      /* from WELCOME, marks our row */
-static long round_now;          /* from START; STANDINGS for another round are old */
-static int standings_seq;       /* newest STANDINGS taken this round */
-static Progress progress[MAX_PLAYERS];
+static Standings standings;
 
 static int screen;              /* the race screen is up: no plain printing */
 static long long race_start;    /* now_ms() at START */
@@ -46,9 +44,9 @@ static int redraw;              /* something on the screen changed */
 static void draw_race(void)
 {
     RaceView v = {
-        .round = (int)round_now, .elapsed_ms = now_ms() - race_start,
+        .round = standings.round, .elapsed_ms = now_ms() - race_start,
         .sentence = sentence, .typed = typed, .wrong = wrong_keys, .names = names,
-        .gone = gone, .progress = progress, .self = player_id
+        .gone = gone, .progress = standings.players, .self = player_id
     };
 
     ui_race(&v);
@@ -63,50 +61,6 @@ static void leave_screen(void)
     draw_race();                /* the final picture stays on screen */
     ui_race_end();
     screen = 0;
-}
-
-/* Digits only, at most 9 of them, so nothing from the network overflows an int.
-   Returns -1 if there is no number. */
-static int read_number(const char **p)
-{
-    int value = 0, digits = 0;
-
-    while (**p >= '0' && **p <= '9' && digits < 9) {
-        value = value * 10 + (*(*p)++ - '0');
-        digits++;
-    }
-    return digits > 0 && !(**p >= '0' && **p <= '9') ? value : -1;
-}
-
-/* "<round> <seq> <id:correct:wpm:state>...". Taken whole or not at all, and only if
-   it is this round's and newer than the last one: UDP may reorder them (M4). */
-static void take_standings(const char *args)
-{
-    Progress next[MAX_PLAYERS] = {{0}};
-    int round = read_number(&args), seq;
-
-    if (round != round_now || round <= 0 || *args++ != ' ')
-        return;
-    seq = read_number(&args);
-    if (seq <= standings_seq)
-        return;
-    while (*args == ' ') {
-        int id, correct, wpm;
-
-        args++;
-        if ((id = read_number(&args)) < 0 || id >= MAX_PLAYERS || next[id].state ||
-            *args++ != ':' || (correct = read_number(&args)) < 0 ||
-            correct > MAX_SENTENCE || *args++ != ':' ||
-            (wpm = read_number(&args)) < 0 || *args++ != ':' ||
-            (*args != 'r' && *args != 'f' && *args != 'l'))
-            return;
-        next[id] = (Progress){.correct = correct, .wpm = wpm, .state = *args++};
-    }
-    if (*args != '\0')
-        return;
-    memcpy(progress, next, sizeof progress);
-    standings_seq = seq;
-    redraw = 1;
 }
 
 static int connect_to(const char *host, const char *port)
@@ -292,9 +246,7 @@ static void handle_line(const char *line)
         memset(&typed, 0, sizeof typed);
         from_keyboard.len = 0;
         raw_mode = term_raw() == 0;     /* -1: stdin is a pipe, stay in line mode */
-        round_now = round;
-        standings_seq = 0;
-        memset(progress, 0, sizeof progress);
+        standings_start(&standings, (int)round);
         race_start = now_ms();
         screen = raw_mode && ui_enabled();  /* drawing typing needs raw keys */
         if (screen) {
@@ -305,6 +257,7 @@ static void handle_line(const char *line)
             print_safe(rest + 1);   /* the sentence, spaces kept */
         }
     } else if ((args = proto_args(line, "RESULTS")) != NULL) {
+        standings.racing = 0;       /* a late STANDINGS must not change the last frame */
         if (raw_mode) {
             raw_mode = 0;
             term_restore();         /* READY needs line mode back in the lobby */
@@ -326,10 +279,12 @@ static void handle_line(const char *line)
                 names[id][0] = '\0';
             }
         racing = 0;
+        standings.racing = 0;
         printf("Back in the lobby. Type READY to race again\n");
         fflush(stdout);
     } else if ((args = proto_args(line, "STANDINGS")) != NULL) {
-        take_standings(args);
+        if (standings_take(&standings, args))
+            redraw = 1;
     } else if (proto_args(line, "PONG") == NULL) {
         leave_screen();             /* an ERROR, say: keep it readable */
         print_safe(line);
