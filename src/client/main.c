@@ -21,7 +21,6 @@
 #include "client/term.h"
 #include "client/udp.h"
 #include "common/config.h"
-#include "common/datagram.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "common/typing.h"
@@ -256,7 +255,7 @@ static void read_udp(int fd)
     for (int i = 0; i < UDP_BATCH; i++) {
         char text[MAX_LINE + 1];
         const char *args;
-        int got = datagram_read(fd, text, NULL);
+        int got = udp_read(fd, text);
 
         if (got < 0)
             break;
@@ -272,7 +271,7 @@ int main(int argc, char **argv)
     const char *pos[3], *host, *port;
     long long last_heard, next_ping, next_hello = 0;
     int sock, udp = -1, got, n, more, nfds;
-    int count = 0, tcp_only = 0, options = 1;
+    int count = 0, tcp_only = 0, options = 1, not_found = 0;
 
     for (int i = 1; i < argc; i++) {
         if (options && strcmp(argv[i], "--") == 0)
@@ -297,19 +296,23 @@ int main(int argc, char **argv)
     if (count == 1 && !tcp_only) {
         struct sockaddr_in peer;
 
-        if (udp_discover(DEFAULT_PORT, &peer) < 0 ||
-            !inet_ntop(AF_INET, &peer.sin_addr, host_text, sizeof host_text)) {
-            fprintf(stderr, "no server found; try %s %s <server-address> [port]\n",
-                    argv[0], pos[0]);
-            return 1;
+        /* No OFFER (UDP blocked, or the server could not open it): try this machine,
+           as the client did before discovery. */
+        if (udp_discover(DEFAULT_PORT, &peer) == 0 &&
+            inet_ntop(AF_INET, &peer.sin_addr, host_text, sizeof host_text)) {
+            host = host_text;
+            snprintf(port_text, sizeof port_text, "%u", (unsigned)ntohs(peer.sin_port));
+        } else {
+            not_found = 1;
         }
-        host = host_text;
-        snprintf(port_text, sizeof port_text, "%u", (unsigned)ntohs(peer.sin_port));
     }
     signal(SIGPIPE, SIG_IGN);
     sock = connect_to(host, port);
     if (sock < 0) {
         fprintf(stderr, "cannot connect to %s port %s\n", host, port);
+        if (not_found)
+            fprintf(stderr, "no server found on the network; try %s %s <server-address>\n",
+                    argv[0], pos[0]);
         return 1;
     }
     if (sock >= FD_SETSIZE) {
@@ -318,7 +321,7 @@ int main(int argc, char **argv)
     }
     set_nodelay(sock);
     if (!tcp_only) {
-        udp = udp_connect(sock);
+        udp = udp_open(sock);
         if (udp >= FD_SETSIZE) {
             close(udp);
             udp = -1;

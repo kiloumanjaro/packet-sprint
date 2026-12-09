@@ -61,6 +61,8 @@ All in M4.
 - If HELLO reaches the server but the return path is blocked, use `client --tcp name [host] [port]`
   to skip discovery and HELLO. With no host in this mode, the client uses loopback.
 - Read UDP sockets without blocking. `select()` may report one readable and then have nothing.
+- STANDINGS may come from a different address of the server than the one the client connected
+  to, when the server has several. The client accepts them from any address on the server's port.
 
 ## One race
 
