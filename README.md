@@ -47,6 +47,7 @@ src/server/
 src/client/
   main.c        connection and the select() loop
   term          raw keyboard mode                (M3)
+  ui            the screens                      (race done, the rest #15)
 data/           the sentences
 tests/          unit tests, and a test against the real server
 ```

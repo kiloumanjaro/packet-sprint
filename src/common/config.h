@@ -30,6 +30,12 @@
 #define HELLO_MS        1000    /* client sends UDP HELLO this often */
 #define UDP_STALE_MS    3000    /* no HELLO for this long = send STANDINGS over TCP */
 
+/* The client's screens */
+#define SCREEN_MAX      80      /* wider terminals still get an 80-column layout */
+#define BAR             20      /* characters in a progress bar */
+#define ROW_MAX         52      /* widest player row, also the rule under the typing */
+#define FRAME_MAX       8192    /* one drawn screen, escape codes included */
+
 /* The Makefile shortens these three for the timeout tests. */
 #ifndef JOIN_LIMIT_MS
 #define JOIN_LIMIT_MS   5000    /* a new connection must send JOIN within this */

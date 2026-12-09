@@ -131,10 +131,11 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/client/main.c` | Connection and the `select()` loop | M1 done, grows in M3 to M4 |
 | `src/client/term.{h,c}` | Raw keyboard mode | Interface only, M3 |
 | `src/client/udp.{h,c}` | Client side of UDP | Created in M4 |
-| `src/client/ui.{h,c}` | The four screens | Created in M5, see section 10 |
+| `src/client/ui.{h,c}` | The four screens | Race screen done (#8), the other three in #15 |
 | `tests/test_common.c` | Unit tests for `src/common` | Done |
 | `tests/test_race.c` | Unit tests for the rules | Lobby done, the rest is M2 |
 | `tests/test_sentences.c` | Unit tests for the sentences | Done |
+| `tests/test_ui.c` | The race screen fits 80 columns in the hard cases | Done |
 | `tests/smoke.py` | Starts the real server and client and talks to them | M1 done, grows each milestone |
 
 ## 5. Race rules
