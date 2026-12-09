@@ -278,17 +278,21 @@ and tested on Ubuntu under WSL 2 only.
 ### Race screen
 
 ```
-Every handshake begins with someone
-willing to speak first.
+  Every handshake begins with someone willing to speak first.
 
 > Every handshake begins wi_
-------------------------------------------
-Round 1                     time 0:14
 
-ana   [############........]  60%  62 wpm
-ben   [#########...........]  45%  55 wpm
-cy    [####################] DONE  71 wpm
+----------------------------------------------------
+Round 1                                    time 0:14
+
+> ana          [########............]  42%  21 wpm
+  ben          [#########...........]  45%  23 wpm
+  cy           [####################] DONE  71 wpm
 ```
+
+The sentence wraps at the terminal width, at most 80. Wrong keys show in reverse red, and the
+line under the typing says how many to backspace. The rule is 52 columns (`ROW_MAX`), the time is
+right-aligned to it, and names are padded to 12. Your row starts with `>` and is bold.
 
 ## 11. Parking lot
 
