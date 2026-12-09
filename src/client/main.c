@@ -1,7 +1,8 @@
 /* Client. Working now (M3): joins, shows who joins, is ready or leaves, shows the
    countdown, the sentence and the results, and keeps the connection alive. In the
    lobby each line you type is sent as a raw message (try READY). During a race the
-   terminal goes raw and every key is sent at once as KEYS.
+   terminal goes raw and every key is sent at once as KEYS. On a terminal the race
+   is a live screen (ui.c); with stdout piped it stays plain lines, as the tests read.
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
@@ -17,6 +18,7 @@
 #include <unistd.h>
 
 #include "client/term.h"
+#include "client/ui.h"
 #include "common/config.h"
 #include "common/net.h"
 #include "common/protocol.h"
@@ -30,6 +32,36 @@ static LineBuf from_keyboard;   /* file scope: START throws away a half-typed li
 static char sentence[MAX_SENTENCE + 1];
 static Typed typed;             /* must see exactly the bytes sent in KEYS */
 static int raw_mode;            /* raw keys during a race; 0 = line mode */
+static char wrong_keys[MAX_WRONG];  /* what typed.wrong counts, for the screen */
+
+static int player_id = -1;      /* from WELCOME, marks our row */
+static Standings standings;
+
+static int screen;              /* the race screen is up: no plain printing */
+static long long race_start;    /* now_ms() at START */
+static int redraw;              /* something on the screen changed */
+
+static void draw_race(void)
+{
+    RaceView v = {
+        .round = standings.round, .elapsed_ms = now_ms() - race_start,
+        .sentence = sentence, .typed = typed, .wrong = wrong_keys, .names = names,
+        .gone = gone, .progress = standings.players, .self = player_id
+    };
+
+    ui_race(&v);
+    redraw = 0;
+}
+
+/* Back to plain lines under the last frame, before anything else is printed. */
+static void leave_screen(void)
+{
+    if (!screen)
+        return;
+    draw_race();                /* the final picture stays on screen */
+    ui_race_end();
+    screen = 0;
+}
 
 static int connect_to(const char *host, const char *port)
 {
@@ -119,12 +151,16 @@ static int race_keys(int sock)
         typed_key(&typed, sentence, kept[j]);
         if (typed.correct == before.correct && typed.wrong == before.wrong)
             continue;               /* ignored key: the server ignores it too */
-        if (kept[j] == KEY_BACKSPACE)
+        if (typed.wrong > before.wrong)
+            wrong_keys[before.wrong] = kept[j];
+        if (screen)
+            redraw = 1;
+        else if (kept[j] == KEY_BACKSPACE)
             fputs("\b \b", stdout);
         else
             putchar(kept[j]);       /* wrong keys show too, until backspaced */
     }
-    if (typed_done(&typed, sentence))
+    if (!screen && typed_done(&typed, sentence))
         printf("\nFinished, waiting for the others\n");
     fflush(stdout);
     memcpy(msg, "KEYS ", 5);        /* fits: 5 + 64 + 1 <= sizeof msg */
@@ -167,7 +203,11 @@ static void handle_line(const char *line)
     int id, ready, ms;
     long round;
 
-    if ((args = proto_args(line, "PLAYER")) != NULL) {
+    if ((args = proto_args(line, "WELCOME")) != NULL) {
+        if (player_id < 0 && sscanf(args, "%d", &id) == 1 && id >= 0 && id < MAX_PLAYERS)
+            player_id = id;
+        print_safe(line);
+    } else if ((args = proto_args(line, "PLAYER")) != NULL) {
         if (sscanf(args, "%d %d %13s", &id, &ready, name) != 3 ||   /* 13 = MAX_NAME + 1 */
             id < 0 || id >= MAX_PLAYERS || ready < 0 || ready > 1 || !name_valid(name))
             return;
@@ -182,8 +222,12 @@ static void handle_line(const char *line)
         if (sscanf(args, "%d", &id) != 1 || id < 0 || id >= MAX_PLAYERS ||
             names[id][0] == '\0')
             return;
-        printf("%s left\n", names[id]);
-        fflush(stdout);
+        if (screen) {
+            redraw = 1;             /* the row says LEFT */
+        } else {
+            printf("%s left\n", names[id]);
+            fflush(stdout);
+        }
         if (racing)
             gone[id] = 1;
         else
@@ -202,13 +246,24 @@ static void handle_line(const char *line)
         memset(&typed, 0, sizeof typed);
         from_keyboard.len = 0;
         raw_mode = term_raw() == 0;     /* -1: stdin is a pipe, stay in line mode */
-        printf("Round %ld: ", round);
-        print_safe(rest + 1);       /* the sentence, spaces kept */
+        standings_start(&standings, (int)round);
+        race_start = now_ms();
+        screen = raw_mode && ui_enabled();  /* drawing typing needs raw keys */
+        if (screen) {
+            ui_clear();
+            draw_race();
+        } else {
+            printf("Round %ld: ", round);
+            print_safe(rest + 1);   /* the sentence, spaces kept */
+        }
     } else if ((args = proto_args(line, "RESULTS")) != NULL) {
+        standings.racing = 0;       /* a late STANDINGS must not change the last frame */
         if (raw_mode) {
             raw_mode = 0;
             term_restore();         /* READY needs line mode back in the lobby */
-            if (!typed_done(&typed, sentence))
+            if (screen)
+                leave_screen();
+            else if (!typed_done(&typed, sentence))
                 putchar('\n');      /* end the half-typed echo line */
         }
         print_results(args);
@@ -216,6 +271,7 @@ static void handle_line(const char *line)
         if (raw_mode) {             /* LOBBY without RESULTS: restore anyway */
             raw_mode = 0;
             term_restore();
+            leave_screen();
         }
         for (id = 0; id < MAX_PLAYERS; id++)
             if (gone[id]) {
@@ -223,11 +279,14 @@ static void handle_line(const char *line)
                 names[id][0] = '\0';
             }
         racing = 0;
+        standings.racing = 0;
         printf("Back in the lobby. Type READY to race again\n");
         fflush(stdout);
-    } else if (proto_args(line, "STANDINGS") != NULL) {
-        /* arrive 10 times a second; #8 draws them */
+    } else if ((args = proto_args(line, "STANDINGS")) != NULL) {
+        if (standings_take(&standings, args))
+            redraw = 1;
     } else if (proto_args(line, "PONG") == NULL) {
+        leave_screen();             /* an ERROR, say: keep it readable */
         print_safe(line);
     }
 }
@@ -238,7 +297,7 @@ int main(int argc, char **argv)
     char line[MAX_LINE], msg[MAX_LINE + 1], default_port[8];
     const char *host = argc > 2 ? argv[2] : "127.0.0.1";    /* TODO(M4): discovery */
     const char *port = argc > 3 ? argv[3] : default_port;
-    long long last_heard, next_ping;
+    long long last_heard, next_ping, shown_secs = -1;
     int sock, got, n, more;
 
     snprintf(default_port, sizeof default_port, "%d", DEFAULT_PORT);
@@ -269,6 +328,12 @@ int main(int argc, char **argv)
 
         if (last_heard + DEAD_MS < wait)
             wait = last_heard + DEAD_MS;
+        if (screen) {               /* the clock on screen ticks every second */
+            long long tick = race_start + ((now_ms() - race_start) / 1000 + 1) * 1000;
+
+            if (tick < wait)
+                wait = tick;
+        }
         wait -= now_ms();
         if (wait < 0)
             wait = 0;
@@ -292,6 +357,7 @@ int main(int argc, char **argv)
             while ((more = linebuf_next(&from_server, line)) == 1)
                 handle_line(line);
             if (got == 0 || got == -2 || more < 0) {
+                leave_screen();
                 fprintf(stderr, "disconnected\n");
                 return 1;
             }
@@ -303,8 +369,10 @@ int main(int argc, char **argv)
                     perror("send");
                     return 1;
                 }
-                if (got > 0)
+                if (got > 0) {
+                    leave_screen();
                     return 0;
+                }
             } else {
                 got = linebuf_read(&from_keyboard, STDIN_FILENO);
                 while ((more = linebuf_next(&from_keyboard, line)) == 1) {
@@ -319,7 +387,12 @@ int main(int argc, char **argv)
             }
         }
 
+        if (screen && (redraw || (now_ms() - race_start) / 1000 != shown_secs)) {
+            draw_race();
+            shown_secs = (now_ms() - race_start) / 1000;
+        }
         if (now_ms() - last_heard >= DEAD_MS) {
+            leave_screen();
             fprintf(stderr, "server not responding\n");
             return 1;
         }
