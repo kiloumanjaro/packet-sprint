@@ -131,10 +131,11 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/client/main.c` | Connection and the `select()` loop | M1 done, grows in M3 to M4 |
 | `src/client/term.{h,c}` | Raw keyboard mode | Interface only, M3 |
 | `src/client/udp.{h,c}` | Client side of UDP | Created in M4 |
-| `src/client/ui.{h,c}` | The four screens | Created in M5, see section 10 |
+| `src/client/ui.{h,c}` | The four screens | Race screen done (#8), the other three in #15 |
 | `tests/test_common.c` | Unit tests for `src/common` | Done |
 | `tests/test_race.c` | Unit tests for the rules | Lobby done, the rest is M2 |
 | `tests/test_sentences.c` | Unit tests for the sentences | Done |
+| `tests/test_ui.c` | The race screen fits 80 columns in the hard cases | Done |
 | `tests/smoke.py` | Starts the real server and client and talks to them | M1 done, grows each milestone |
 
 ## 5. Race rules
@@ -219,7 +220,7 @@ and assume the deadline is Monday the 14th. Correct them when the exact date is 
 | 14 | Due | | |
 
 - By the 2nd: whoever has the Mac runs `make test` and reports.
-- By the 7th: the three open screens in section 10 are designed.
+- By the 7th: the three open screens in section 10 are designed. *(Done, #7)*
 
 **Working in parallel:** M2 is mostly `race.c` and its test, M3's raw mode is only `term.c`, and
 M4's discovery needs no race. `main.c` on each side is where they meet, so agree before two
@@ -266,28 +267,193 @@ and tested on Ubuntu under WSL 2 only.
 | Instructor runs it on | Linux and WSL |
 | Name | Packet Sprint |
 | Race screen | Sentence on top, see below |
+| Lobby, countdown and results screens | Same layout as the race screen, see below |
+| Key that makes a player ready | Enter |
 | Instructor proposal | [docs/PROPOSAL.md](docs/PROPOSAL.md) |
 | Repository | Public, on GitHub |
 
 **Still open**
 
 1. The exact deadline.
-2. The lobby, countdown and results screens. *(Design them by 7 December, before M5)*
 
 ### Race screen
 
 ```
-Every handshake begins with someone
-willing to speak first.
+  Every handshake begins with someone willing to speak first.
 
 > Every handshake begins wi_
-------------------------------------------
-Round 1                     time 0:14
 
-ana   [############........]  60%  62 wpm
-ben   [#########...........]  45%  55 wpm
-cy    [####################] DONE  71 wpm
+----------------------------------------------------
+Round 1                                    time 0:14
+
+> ana          [########............]  42%  21 wpm
+  ben          [#########...........]  45%  23 wpm
+  cy           [####################] DONE  71 wpm
 ```
+
+The sentence wraps at the terminal width, at most 80. Wrong keys show in reverse red, and the
+line under the typing says how many to backspace. The rule is 52 columns (`ROW_MAX`), the time is
+right-aligned to it, and names are padded to 12. Your row starts with `>` and is bold.
+
+### The other three screens
+
+The four screens share one layout:
+
+- **Top:** text in the sentence's place, indented 2, then a blank line, then the typing line (or
+  what stands in its place), then a status line.
+- **A rule** 52 columns wide (`ROW_MAX`), then a header line: the phase on the left, a clock or
+  count right-aligned to the rule.
+- **Player rows**, one per player. Your row starts with `>` and is bold. Names are padded to 12
+  and followed by one space, so the marker, the names and the column after them stay put from
+  one screen to the next.
+
+When the sentence fits on one line, the rule is on row 5 on every screen, so only the text
+changes. A sentence that wraps (some are 81 to 87 characters, and the race wraps at 78) pushes
+the rule down one row per extra line. The race screen already does this while the typing
+wraps, so the rows move once at START and once more as the typing reaches each new line. The
+results screen keeps the race's top part at the height it ended at, so leaving the race does
+not move the rows.
+
+Lines stay within 80 columns. With stdout not a terminal, the client keeps printing plain lines,
+as the tests expect.
+
+#### Lobby
+
+Press **Enter** to send READY. Enter is a deliberate key, which matters because READY cannot be
+undone. With stdin a terminal, the lobby runs in raw mode, as the race does:
+
+- Enter sends READY. Both `\r` (what a terminal sends in raw mode) and `\n` count as Enter.
+  Pressing it again does nothing, because a second READY announces nothing.
+- Ctrl-C quits, and so does Ctrl-D (byte 4), which quits the lobby today by closing stdin.
+- Every other key is ignored.
+
+With stdin not a terminal, a typed `READY` line still works, so the pipe tests do not change.
+`check_pty_race` in `tests/smoke.py` writes `READY\n` to a pty: with `\n` counted as Enter it
+still passes, and #15 changes it to write `\r`, which is what a real terminal sends.
+
+```
+  Press Enter when you are ready. Ctrl-C or Ctrl-D quits.
+  The race starts when everyone is ready.
+
+  cy is ready
+----------------------------------------------------
+Lobby                                   1 of 3 ready
+
+> ana          waiting
+  ben          waiting
+  cy           ready
+```
+
+- Rows are in id order, as in the race. The state is a word, so bold is never the only sign.
+- The status line shows the latest notice: `<name> joined`, `<name> is ready`, `<name> left`.
+  A player who leaves loses their row.
+- Joining sends you a PLAYER for everyone already there, yourself included, in any order. The
+  server queues them right behind WELCOME, so PLAYER messages from the same `read()` as WELCOME
+  only fill the rows and set no notice. Only later ones do. If TCP splits them, the worst case
+  is one notice about a player who was already there.
+- With fewer than 2 players, the status line says so and nothing starts:
+
+```
+  Press Enter when you are ready. Ctrl-C or Ctrl-D quits.
+  The race starts when everyone is ready.
+
+  ben left. Waiting for at least one more player
+----------------------------------------------------
+Lobby                                   0 of 1 ready
+
+> ana          waiting
+```
+
+- After you press Enter, the top lines change. This one is 8 players with 12-letter names:
+
+```
+  You are ready. The race starts when everyone is.
+  Ctrl-C or Ctrl-D quits.
+
+  gus joined
+----------------------------------------------------
+Lobby                                   6 of 8 ready
+
+> ana          ready
+  christabelle ready
+  ben          ready
+  maximilian-r ready
+  dora         waiting
+  eve_2004     ready
+  fumiko       ready
+  gus          waiting
+```
+
+- If the countdown stops because players left, the lobby comes back with everyone waiting
+  (the server resets READY) and the status line says `Countdown stopped: <name> left`.
+
+#### Countdown
+
+This is the race screen with no sentence yet: empty bars, and the cursor already after `> `
+(drawn as `_`). Keys pressed now are dropped, not sent. The header counts 3, 2, 1 by the
+client's clock from COUNTDOWN. It says "Get ready" rather than the round, because COUNTDOWN
+does not carry the round and a player who just joined does not know it. When START arrives,
+the sentence fills the top and the race screen takes over.
+
+```
+  The sentence appears here when the race starts.
+
+> _
+
+----------------------------------------------------
+Get ready                                starts in 3
+
+> ana          [....................]   0%   0 wpm
+  ben          [....................]   0%   0 wpm
+  cy           [....................]   0%   0 wpm
+```
+
+With 8 players and 12-letter names the rows are the race rows, which `tests/test_ui.c` already
+checks at that size.
+
+#### Results
+
+The sentence stays on top. The typing lines are replaced by a bold summary of your result,
+padded with blank lines to the height the typing had, so the rule stays where it was. Rows are
+in RESULTS order, best first. Each shows the place where the race had its bar, then WPM and
+time (`did not finish` for `-`, and `left` for a `-` from a player who left). The header counts
+down the 8 seconds to the lobby.
+
+```
+  Every handshake begins with someone willing to speak first.
+
+  You came 2nd of 3: 62 wpm in 11.4 s
+
+----------------------------------------------------
+Round 1 results                        lobby in 0:06
+
+  cy           1st  71 wpm  10.2 s
+> ana          2nd  62 wpm  11.4 s
+  ben          3rd  55 wpm  12.9 s
+```
+
+Here 8 players run out the 120 seconds, two do not finish and two left:
+
+```
+  Every handshake begins with someone willing to speak first.
+
+  You did not finish: 6th of 8, 31 wpm
+  Time is up
+----------------------------------------------------
+Round 3 results                        lobby in 0:08
+
+  christabelle 1st  88 wpm  14.7 s
+  maximilian-r 2nd  74 wpm  17.0 s
+  ben          3rd  61 wpm  21.3 s
+  fumiko       4th  40 wpm  98.6 s
+  dora         5th  35 wpm  did not finish
+> ana          6th  31 wpm  did not finish
+  gus          7th  12 wpm  left
+  eve_2004     8th   0 wpm  left
+```
+
+Summary lines: `You won! 71 wpm in 10.2 s`, `You came 2nd of 3: ...`, `You did not finish: ...`.
+The status line says `Time is up` only when the 120 seconds ran out.
 
 ## 11. Parking lot
 
