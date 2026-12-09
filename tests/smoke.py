@@ -1,4 +1,4 @@
-"""Starts the real server and talks to it over TCP. Run with: make test"""
+"""Exercises the real server and client over TCP and UDP. Run with: make test."""
 import os
 import pty
 import select
@@ -35,6 +35,12 @@ class Peer:
     def expect(self, want):
         got = self.line()
         assert got.startswith(want), f"wanted {want!r}, got {got!r}"
+
+    def until(self, want):
+        while got := self.line():
+            if got.startswith(want):
+                return got
+        raise AssertionError(f"connection closed, wanted {want!r}")
 
     def close(self):
         self.f.close()
@@ -102,9 +108,10 @@ def check_server():
 
 
 class Client:
-    def __init__(self, program, name, port, stdin=subprocess.PIPE):
+    def __init__(self, program, name, port, stdin=subprocess.PIPE, *, tcp_only=False):
         self.p = subprocess.Popen(
-            [os.path.join(ROOT, "build", program), name, "127.0.0.1", str(port)],
+            [os.path.join(ROOT, "build", program), name, "127.0.0.1", str(port)]
+            + (["--tcp"] if tcp_only else []),
             stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
     def line(self, want):
@@ -311,6 +318,126 @@ def check_timeouts(server):
     assert b"server not responding" in idle.p.stderr.read()
 
 
+def check_udp_discovery():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.connect(("127.0.0.1", PORT))
+        udp.settimeout(2)
+        for junk in (b"", b"junk", b"DISCOVER 9", b"DISCOVER 1\n",
+                     b"DISCOVER 1\x00junk", b"DISCOVER " + b"0" * 512 + b"1"):
+            udp.send(junk)
+        udp.send(b"DISCOVER 1")
+        assert udp.recv(512) == f"OFFER 1 {PORT} 0 8 LOBBY".encode()
+        assert not select.select([udp], [], [], 0.1)[0], "unexpected extra OFFER"
+
+
+def check_udp_standings():
+    ana = Peer("JOIN 1 ana\n")
+    ben = Peer("JOIN 1 ben\n")
+    _, ana_id, ana_token = ana.until("WELCOME ").split()
+    _, ben_id, ben_token = ben.until("WELCOME ").split()
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wrong:
+            for receiver in (udp, wrong):
+                receiver.connect(("127.0.0.1", PORT))
+                receiver.settimeout(5)
+            for p in (ana, ben):
+                p.s.settimeout(6)
+                p.send("READY\n")
+            ana.until("START ")
+            ben.until("START ")
+            udp.send(f"HELLO {ana_id} {ana_token}".encode())
+            sent = time.monotonic()
+            text = udp.recv(512).decode("ascii")
+            verb, round_, seq, *entries = text.split()
+            assert verb == "STANDINGS" and text == text.strip(), text
+            assert entries == [f"{ana_id}:0:0:r", f"{ben_id}:0:0:r"], text
+
+            while (got := ben.until(f"STANDINGS {round_} ")) != text:
+                assert int(got.split()[2]) < int(seq), (got, text)
+
+            # A valid token belonging to a different ID must not redirect UDP.
+            wrong.send(f"HELLO {ana_id} {ben_token}".encode())
+            wrong.send(f"HELLO {ben_id} {ana_token}".encode())
+            assert int(udp.recv(512).split()[2]) > int(seq)
+            assert not select.select([wrong], [], [], 0.15)[0], "HELLO changed the endpoint"
+
+            ana.send("PING\n")
+            while (line := ana.line()) != "PONG":
+                # A TCP snapshot may already be queued from before the first HELLO.
+                assert line.startswith("STANDINGS ") and int(line.split()[2]) < int(seq), line
+            fallback = ana.until(f"STANDINGS {round_} ")
+            assert time.monotonic() - sent >= 2.95, "fell back before the HELLO expired"
+            assert int(fallback.split()[2]) > int(seq), fallback
+    finally:
+        ana.close()
+        ben.close()
+
+
+def check_client_hello():
+    # Give the real client a WELCOME and observe its UDP traffic directly.
+    with socket.socket() as listener, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.listen()
+        listener.settimeout(3)
+        udp.bind(("127.0.0.1", port))
+        udp.settimeout(3)
+        for tcp_only in (True, False):
+            client = Client("client", "ana", port, tcp_only=tcp_only)
+            try:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as tcp:
+                    conn.settimeout(3)
+                    assert tcp.readline() == b"JOIN 1 ana\n"
+                    conn.sendall(b"WELCOME 0 0123456789abcdef\n")
+                    client.expect("WELCOME 0 ")
+                    if tcp_only:
+                        assert not select.select([udp], [], [], 1.2)[0], "--tcp sent UDP"
+                    else:
+                        first, addr = udp.recvfrom(512)
+                        second, same_addr = udp.recvfrom(512)
+                        assert first == second == b"HELLO 0 0123456789abcdef"
+                        assert addr == same_addr
+                    client.p.stdin.close()
+                    assert client.p.wait(3) == 0
+            finally:
+                if client.p.poll() is None:
+                    client.p.terminate()
+                    client.p.wait(3)
+
+
+def check_udp_disconnect():
+    # Reuse the player ID before its original binding would have expired.
+    old = Peer("JOIN 1 old\n", FAST_PORT)
+    other = Peer("JOIN 1 other\n", FAST_PORT)
+    _, old_id, token = old.until("WELCOME ").split()
+    other.until(f"PLAYER {old_id} 0 old")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.connect(("127.0.0.1", FAST_PORT))
+        udp.settimeout(2)
+        hello = f"HELLO {old_id} {token}".encode()
+        udp.send(hello)
+        # An OFFER on the same socket confirms the earlier HELLO was processed.
+        udp.send(b"DISCOVER 1")
+        assert udp.recv(512).startswith(b"OFFER ")
+        old.close()
+        other.until(f"LEFT {old_id}")
+        new = Peer("JOIN 1 new\n", FAST_PORT)
+        try:
+            new.until(f"WELCOME {old_id} ")
+            udp.send(hello)  # the old token must not bind the reused ID
+            for p in (new, other):
+                p.send("READY\n")
+            new.until("STANDINGS ")
+            assert not select.select([udp], [], [], 0.1)[0], "disconnected endpoint reused"
+        finally:
+            new.close()
+            other.close()
+
+
 def start_server(program, port):
     s = subprocess.Popen([os.path.join(ROOT, "build", program), str(port)],
                          stdout=subprocess.PIPE)
@@ -321,6 +448,7 @@ def start_server(program, port):
 check_sentences()
 servers = [start_server("server", PORT), start_server("server_fast", FAST_PORT)]
 try:
+    check_udp_discovery()
     check_server()
     time.sleep(0.2)                     # let the server notice everyone left
     check_client()
@@ -329,6 +457,9 @@ try:
     check_pty_race()
     time.sleep(0.2)                     # let the fast server notice everyone left
     check_timeouts(servers[1])
+    check_udp_standings()
+    check_client_hello()
+    check_udp_disconnect()
     assert all(s.poll() is None for s in servers), "a server died"
 finally:
     for s in servers:

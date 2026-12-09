@@ -1,6 +1,4 @@
-/* Server: one thread, one poll() loop. Working now (M3): join, ready, leave,
-   dropping silent connections, running the race phases, scoring KEYS and sending
-   STANDINGS. Run make todo for what comes next. */
+/* Server: one poll() loop for TCP sessions, UDP and race deadlines. */
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -14,16 +12,21 @@
 #include <unistd.h>
 
 #include "common/config.h"
+#include "common/datagram.h"
 #include "common/net.h"
 #include "common/protocol.h"
 #include "server/race.h"
 #include "server/sentences.h"
+#include "server/udp.h"
 
 typedef struct {
     int fd;                     /* -1 = free slot */
     int id;                     /* player id, -1 until JOIN succeeds */
     int dead;                   /* close it at the end of this loop turn */
     long long deadline;         /* dropped if silent until then (now_ms() time) */
+    unsigned long long token;
+    struct sockaddr_in udp_peer;
+    long long udp_deadline;     /* 0 until a valid HELLO, or after it expires */
     char name[MAX_NAME + 1];
     LineBuf in;
     char out[OUT_MAX];
@@ -152,11 +155,11 @@ static void handle_join(Conn *c, const char *args)
     }
 
     c->id = id;
+    c->token = token;
     strcpy(c->name, name);      /* fits: name_valid() checked the length */
     printf("%s joined as %d\n", c->name, c->id);
 
-    /* TODO(M4): remember the token, HELLO has to repeat it. */
-    conn_send(c, "WELCOME %d %016llx\n", c->id, token);
+    conn_send(c, "WELCOME %d %016llx\n", c->id, c->token);
     for (int i = 0; i < MAX_CONNS; i++) {
         if (!is_player(&conns[i]))
             continue;
@@ -212,6 +215,64 @@ static void conn_read(Conn *c)
         c->deadline = now_ms() + DEAD_MS;
 }
 
+static void send_offer(int fd, const struct sockaddr_in *peer, int port)
+{
+    static const char *const phases[] = {
+        [PHASE_LOBBY] = "LOBBY",
+        [PHASE_COUNTDOWN] = "COUNTDOWN",
+        [PHASE_RACE] = "RACE",
+        [PHASE_RESULTS] = "RESULTS"
+    };
+    char text[MAX_LINE];
+    int players = 0;
+
+    for (int i = 0; i < MAX_CONNS; i++)
+        players += is_player(&conns[i]) && !conns[i].dead;
+    snprintf(text, sizeof text, "OFFER %d %d %d %d %s",
+             PROTO_VERSION, port, players, MAX_PLAYERS, phases[race.phase]);
+    udp_send(fd, peer, text);
+}
+
+static void handle_hello(const char *args, const struct sockaddr_in *peer)
+{
+    unsigned long long token;
+    int id = proto_uint(&args);
+
+    if (id < 0 || id >= MAX_PLAYERS || *args != ' ' ||
+        proto_token(args + 1, &token) < 0)
+        return;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        Conn *c = &conns[i];
+
+        if (is_player(c) && !c->dead && c->id == id && c->token == token) {
+            c->udp_peer = *peer;
+            c->udp_deadline = now_ms() + UDP_STALE_MS;
+            return;
+        }
+    }
+}
+
+static void read_udp(int fd, int port)
+{
+    for (int i = 0; i < UDP_BATCH; i++) {
+        char text[MAX_LINE + 1];
+        struct sockaddr_in peer;
+        const char *args;
+        int got = datagram_read(fd, text, &peer);
+
+        if (got < 0)
+            break;
+        if (got == 0)
+            continue;
+        if ((args = proto_args(text, "DISCOVER")) != NULL) {
+            if (proto_uint(&args) == PROTO_VERSION && *args == '\0')
+                send_offer(fd, &peer, port);
+        } else if ((args = proto_args(text, "HELLO")) != NULL) {
+            handle_hello(args, &peer);
+        }
+    }
+}
+
 static void accept_one(int listener)
 {
     int fd = accept(listener, NULL, NULL);
@@ -246,6 +307,7 @@ static void reap(void)
             close(conns[i].fd);
             conns[i].fd = -1;
             conns[i].out_len = 0;
+            conns[i].udp_deadline = 0;
             if (conns[i].id < 0)
                 continue;
             race_leave(&race, conns[i].id);
@@ -302,8 +364,7 @@ static void announce_phase(void)
     send_players(line);
 }
 
-/* Writes the STANDINGS line, no newline and no sending: #14 sends the same text
-   over UDP. */
+/* The same snapshot goes over either transport. TCP adds the newline. */
 static void standings_text(char *buf, int size, long long now)
 {
     /* fits in MAX_LINE: 8 entries of at most " 7:200:99999:r" after the header */
@@ -320,14 +381,22 @@ static void standings_text(char *buf, int size, long long now)
     }
 }
 
-static void send_standings(void)
+static void send_standings(int udp)
 {
     char line[MAX_LINE];
     long long now = now_ms();
 
     standings_seq++;
     standings_text(line, sizeof line, now);
-    send_players(line);         /* never printed: stdout could fill and block */
+    for (int i = 0; i < MAX_CONNS; i++) {
+        Conn *c = &conns[i];
+
+        if (!is_player(c) || c->dead)
+            continue;
+        if (udp >= 0 && c->udp_deadline > now && udp_send(udp, &c->udp_peer, line) == 0)
+            continue;
+        conn_send(c, "%s\n", line);
+    }
     standings_due = now + TICK_MS;
 }
 
@@ -335,9 +404,16 @@ static void expire(void)
 {
     long long now = now_ms();
 
-    for (int i = 0; i < MAX_CONNS; i++)
-        if (conns[i].fd >= 0 && conns[i].deadline <= now)
-            conns[i].dead = 1;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        Conn *c = &conns[i];
+
+        if (c->fd < 0)
+            continue;
+        if (c->deadline <= now)
+            c->dead = 1;
+        if (c->udp_deadline <= now)
+            c->udp_deadline = 0;
+    }
 }
 
 /* Milliseconds until the nearest deadline, or -1 (wait forever) if there is none. */
@@ -353,13 +429,16 @@ static int next_timeout(void)
             best = left;
     }
     for (int i = 0; i < MAX_CONNS; i++) {
+        const Conn *c = &conns[i];
+        long long deadline = c->deadline;
         int left;
 
-        if (conns[i].fd < 0)
+        if (c->fd < 0)
             continue;
+        if (c->udp_deadline && c->udp_deadline < deadline)
+            deadline = c->udp_deadline;
         /* a dead one (killed while announcing) must be reaped now, not at its deadline */
-        left = conns[i].dead ? 0 :
-               conns[i].deadline > now ? (int)(conns[i].deadline - now) : 0;
+        left = !c->dead && deadline > now ? (int)(deadline - now) : 0;
         if (best < 0 || left < best)
             best = left;
     }
@@ -387,8 +466,9 @@ static int listen_on(int port)
 
 int main(int argc, char **argv)
 {
+    enum { LISTENER, UDP, CLIENTS };
     int port = argc > 1 ? atoi(argv[1]) : DEFAULT_PORT;
-    int listener;
+    int listener, udp;
     char err[256];
 
     if (argc > 2 || port < 1 || port > 65535) {
@@ -411,21 +491,24 @@ int main(int argc, char **argv)
         perror("listen");
         return 1;
     }
+    udp = udp_open(port);
+    if (udp < 0)
+        perror("UDP unavailable; using TCP");
     printf("listening on port %d\n", port);
 
     for (;;) {
-        struct pollfd fds[1 + MAX_CONNS];
+        struct pollfd fds[CLIENTS + MAX_CONNS];
 
-        fds[0].fd = listener;
-        fds[0].events = POLLIN;
+        fds[LISTENER] = (struct pollfd){.fd = listener, .events = POLLIN};
+        fds[UDP] = (struct pollfd){.fd = udp, .events = POLLIN};
         for (int i = 0; i < MAX_CONNS; i++) {
-            fds[1 + i].fd = conns[i].fd;    /* poll() skips negative fds */
-            fds[1 + i].events = POLLIN;
+            fds[CLIENTS + i].fd = conns[i].fd;    /* poll() skips negative fds */
+            fds[CLIENTS + i].events = POLLIN;
             if (conns[i].out_len > 0)
-                fds[1 + i].events |= POLLOUT;
+                fds[CLIENTS + i].events |= POLLOUT;
         }
 
-        if (poll(fds, 1 + MAX_CONNS, next_timeout()) < 0) {
+        if (poll(fds, CLIENTS + MAX_CONNS, next_timeout()) < 0) {
             if (errno == EINTR)
                 continue;
             perror("poll");
@@ -435,9 +518,9 @@ int main(int argc, char **argv)
         for (int i = 0; i < MAX_CONNS; i++) {
             if (conns[i].fd < 0)
                 continue;
-            if (fds[1 + i].revents & POLLOUT)
+            if (fds[CLIENTS + i].revents & POLLOUT)
                 conn_flush(&conns[i]);
-            if (!conns[i].dead && (fds[1 + i].revents & (POLLIN | POLLHUP | POLLERR)))
+            if (!conns[i].dead && (fds[CLIENTS + i].revents & (POLLIN | POLLHUP | POLLERR)))
                 conn_read(&conns[i]);
         }
         expire();               /* after reading, so data that already arrived counts */
@@ -451,9 +534,11 @@ int main(int argc, char **argv)
                 standings_seq = 0;      /* the round's first STANDINGS has seq 1 */
             }
         }
+        if (fds[UDP].revents & (POLLIN | POLLERR))
+            read_udp(udp, port);
         if (race.phase == PHASE_RACE && now_ms() >= standings_due)
-            send_standings();
-        if (fds[0].revents & POLLIN)
+            send_standings(udp);
+        if (fds[LISTENER].revents & POLLIN)
             accept_one(listener);
     }
 }

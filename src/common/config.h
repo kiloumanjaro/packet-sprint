@@ -29,6 +29,8 @@
 #define TICK_MS         100     /* how often STANDINGS go out during a race */
 #define HELLO_MS        1000    /* client sends UDP HELLO this often */
 #define UDP_STALE_MS    3000    /* no HELLO for this long = send STANDINGS over TCP */
+#define DISCOVERY_MS    1000    /* how long to wait for an OFFER */
+#define UDP_BATCH       32      /* datagrams per loop turn, so TCP and timers get a turn */
 
 /* The client's screens */
 #define SCREEN_MAX      80      /* wider terminals still get an 80-column layout */

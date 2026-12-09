@@ -1,7 +1,7 @@
 # Protocol, version 1
 
 Change this file and the code in the same pull request. The "In" column shows the milestone
-that implements each message. M0 works today.
+that implements each message.
 
 ## Basics
 
@@ -58,6 +58,8 @@ All in M4.
   round, or whose seq is not higher than the last one it drew.
 - The server ignores a HELLO with a wrong token, and any datagram it does not understand.
 - No valid HELLO for 3 s: that player's standings go over TCP.
+- If HELLO reaches the server but the return path is blocked, use `client --tcp name [host] [port]`
+  to skip discovery and HELLO. With no host in this mode, the client uses loopback.
 - Read UDP sockets without blocking. `select()` may report one readable and then have nothing.
 
 ## One race
