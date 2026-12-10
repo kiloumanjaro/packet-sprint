@@ -293,6 +293,59 @@ def check_pty_race():
     mia.p.wait(3)
 
 
+def check_pty_screens():
+    """A terminal on stdin and stdout: the lobby, countdown and results are live screens,
+    Enter sends READY, and the keyboard stays raw until the client quits."""
+    time.sleep(0.2)                     # let the fast server notice everyone left
+    master, slave = pty.openpty()
+    scr = subprocess.Popen([os.path.join(ROOT, "build", "client_fast"), "sue", "127.0.0.1",
+                            str(FAST_PORT), "--tcp"], stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    seen = b""
+    pos = 0                             # the screens must come in this order
+
+    def until(text, secs=4):
+        nonlocal seen, pos
+        end = time.monotonic() + secs
+        while (at := seen.find(text.encode(), pos)) < 0:
+            assert time.monotonic() < end, f"no {text!r} on the screen, got {seen[-300:]!r}"
+            if select.select([master], [], [], 0.1)[0]:
+                seen += os.read(master, 4096)
+        pos = at + len(text)
+
+    until("Press Enter when you are ready")     # each frame is drawn top to bottom
+    until("Lobby")
+    until("0 of 1 ready")
+    kim = Client("client_fast", "kim", FAST_PORT)
+    kim.until("sue joined")
+    until("kim joined")                 # a notice on the lobby's status line
+    until("0 of 2 ready")
+    os.write(master, b"x\r")            # a stray key is ignored, Enter is READY
+    until("You are ready")
+    until("1 of 2 ready")
+    kim.type("READY\n")
+    until("The sentence appears here")
+    until("Get ready")
+    until("starts in")
+    os.write(master, b"\r")             # dropped during the countdown, never sent
+    until("time 0:0")                   # the race screen takes over at START
+    until("Time is up")                 # nobody types: the time limit ends the race
+    until(" results")                   # the round counter keeps counting up
+    until("lobby in")
+    until("did not finish")
+    until("Press Enter when you are ready")   # back in the lobby, still a screen
+    os.write(master, b"\x04")           # Ctrl-D quits
+    end = time.monotonic() + 3
+    while scr.poll() is None:           # keep reading: a full terminal blocks the client
+        assert time.monotonic() < end, "Ctrl-D did not quit the lobby"
+        if select.select([master], [], [], 0.1)[0]:
+            os.read(master, 4096)
+    assert scr.returncode == 0, f"client exit status {scr.returncode}"
+    kim.p.stdin.close()
+    kim.p.wait(3)
+    os.close(master)
+
+
 def check_timeouts(server):
     lurker = Peer("", FAST_PORT)        # never joins
     start = time.monotonic()
@@ -455,6 +508,7 @@ try:
     check_keys_race()
     check_race()
     check_pty_race()
+    check_pty_screens()
     time.sleep(0.2)                     # let the fast server notice everyone left
     check_timeouts(servers[1])
     check_udp_standings()
