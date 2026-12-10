@@ -5,6 +5,7 @@ import select
 import signal
 import socket
 import subprocess
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -262,6 +263,20 @@ def check_pty_race():
     master, slave = pty.openpty()
     pat = Client("client_fast", "pat", FAST_PORT, stdin=slave)
     os.close(slave)
+
+    stop = threading.Event()
+
+    def drain():
+        # Nobody reads the echo of what we type. On macOS tcsetattr(TCSAFLUSH) then waits
+        # for it forever, so the client hangs when it enters raw mode. A real terminal reads.
+        while not stop.is_set():
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    os.read(master, 4096)
+                except OSError:
+                    return
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
     pat.until("pat joined")
     mia = Client("client_fast", "mia", FAST_PORT)
     mia.until("mia joined")
@@ -287,6 +302,8 @@ def check_pty_race():
     first = got[len(want):].split(",")[0]
     assert first.startswith("1. pat") and first.endswith(" s"), got
     pat.until("Back in the lobby")      # terminal is line mode again here
+    stop.set()
+    drainer.join()
     os.close(master)                    # EOF: the client exits as with a pipe
     assert pat.p.wait(3) == 0
     mia.p.stdin.close()
