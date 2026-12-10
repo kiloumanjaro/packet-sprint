@@ -14,7 +14,7 @@ sudo apt update && sudo apt install build-essential git python3
 xcode-select --install
 ```
 
-This provides `clang`, `make`, `git` and `python3`. Nobody has tested macOS yet, so please report what happens.
+This provides `clang`, `make`, `git` and `python3`. `make test` passes on macOS 26 (Apple silicon, Apple clang, Python 3.9).
 
 **Windows**
 
