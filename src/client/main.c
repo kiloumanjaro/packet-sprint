@@ -1,8 +1,8 @@
 /* Client: discovers a server, joins, receives standings and shows the lobby,
-   countdown, sentence and results. In the
-   lobby each line you type is sent as a raw message (try READY). During a race the
-   terminal goes raw and every key is sent at once as KEYS. On a terminal the race
-   is a live screen (ui.c); with stdout piped it stays plain lines, as the tests read.
+   countdown, sentence and results. With stdout a terminal, all four are live screens
+   (ui.c) and the keyboard stays raw: Enter sends READY in the lobby, and during a race
+   every key is sent at once as KEYS. With stdout piped it stays plain lines, as the
+   tests read: there each line you type is sent as a raw message (try READY).
 
    The client uses select() although the server uses poll(): the macOS manual says
    poll() does not support devices, and the keyboard is a device. */
@@ -40,9 +40,23 @@ static char wrong_keys[MAX_WRONG];  /* what typed.wrong counts, for the screen *
 static int player_id = -1;      /* from WELCOME, marks our row */
 static Standings standings;
 
-static int screen;              /* the race screen is up: no plain printing */
+typedef enum { NO_SCREEN, LOBBY_SCREEN, COUNTDOWN_SCREEN, RACE_SCREEN, RESULTS_SCREEN } Screen;
+
+static Screen screen;           /* which live screen is up: no plain printing */
 static long long race_start;    /* now_ms() at START */
+static long long phase_start;   /* now_ms() when the current screen began */
 static int redraw;              /* something on the screen changed */
+
+static int readies[MAX_PLAYERS];    /* by id, from PLAYER */
+static int self_ready;          /* we sent READY */
+static char notice[MAX_NAME + 64];  /* latest line for the lobby's status line */
+static int quiet;               /* PLAYER lines right behind WELCOME set no notice */
+static int countdown_ms;        /* from COUNTDOWN */
+static int lobby_raw;           /* raw keys in the lobby: Enter is READY */
+static char last_left[MAX_NAME + 1];
+static Result results[MAX_PLAYERS];
+static int result_count;
+static int time_up;
 
 static void draw_race(void)
 {
@@ -56,14 +70,110 @@ static void draw_race(void)
     redraw = 0;
 }
 
+static int players_here(void)
+{
+    int n = 0;
+
+    for (int id = 0; id < MAX_PLAYERS; id++)
+        n += names[id][0] != '\0';
+    return n;
+}
+
+static int secs_left(long long total_ms)
+{
+    long long left = total_ms - (now_ms() - phase_start);
+
+    return left > 0 ? (int)((left + 999) / 1000) : 0;
+}
+
+static void draw_screen(void)
+{
+    switch (screen) {
+    case LOBBY_SCREEN: {
+        LobbyView v = {
+            .names = names, .ready = readies, .self = player_id, .self_ready = self_ready,
+            .notice = notice
+        };
+
+        ui_lobby(&v);
+        break;
+    }
+    case COUNTDOWN_SCREEN: {
+        CountdownView v = {
+            .names = names, .self = player_id, .secs = secs_left(countdown_ms)
+        };
+
+        ui_countdown(&v);
+        break;
+    }
+    case RACE_SCREEN:
+        draw_race();
+        break;
+    case RESULTS_SCREEN: {
+        ResultsView v = {
+            .round = standings.round, .sentence = sentence, .names = names, .gone = gone,
+            .self = player_id, .results = results, .count = result_count,
+            .secs = secs_left(RESULTS_MS), .top_rows = ui_race_top(), .time_up = time_up
+        };
+
+        ui_results(&v);
+        break;
+    }
+    case NO_SCREEN:
+        break;
+    }
+    redraw = 0;
+}
+
+/* Switches to a live screen, clearing the old one. */
+static void show_screen(Screen next)
+{
+    screen = next;
+    phase_start = now_ms();
+    ui_clear();
+    draw_screen();
+}
+
 /* Back to plain lines under the last frame, before anything else is printed. */
 static void leave_screen(void)
 {
-    if (!screen)
+    if (screen == NO_SCREEN)
         return;
-    draw_race();                /* the final picture stays on screen */
+    draw_screen();              /* the final picture stays on screen */
     ui_race_end();
-    screen = 0;
+    screen = NO_SCREEN;
+}
+
+/* One batch of lobby keys: Enter is READY, Ctrl-D quits, everything else is ignored.
+   Returns 0, 1 to quit, -1 on a send error. Keys during the countdown are dropped. */
+static int send_all(int fd, const char *data, size_t len);
+
+static int lobby_keys(int sock)
+{
+    char in[64];
+    ssize_t r = read(STDIN_FILENO, in, sizeof in);
+
+    if (r < 0)
+        return errno == EINTR ? 0 : -1;
+    if (r == 0)
+        return 1;
+    for (int i = 0; i < (int)r; i++) {
+        if (in[i] == 4)
+            return 1;
+        if ((in[i] == '\r' || in[i] == '\n') && screen == LOBBY_SCREEN && !self_ready) {
+            self_ready = 1;
+            redraw = 1;
+            if (send_all(sock, "READY\n", 6) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static void set_notice(const char *fmt, const char *name)
+{
+    snprintf(notice, sizeof notice, fmt, name);
+    redraw = 1;
 }
 
 static int connect_to(const char *host, const char *port)
@@ -172,6 +282,29 @@ static int race_keys(int sock)
     return send_all(sock, msg, (size_t)n + 6);
 }
 
+/* Keeps the RESULTS entries for the results screen. Stops at the first one it cannot read. */
+static void take_results(const char *args)
+{
+    char took[8];
+    int round, id, wpm, n;
+
+    result_count = 0;
+    time_up = 0;
+    if (sscanf(args, "%d%n", &round, &n) != 1)
+        return;
+    for (args += n; result_count < MAX_PLAYERS &&
+                    sscanf(args, " %d:%d:%7[0-9-]%n", &id, &wpm, took, &n) == 3; args += n) {
+        if (id < 0 || id >= MAX_PLAYERS)
+            break;
+        results[result_count].id = id;
+        results[result_count].wpm = wpm;
+        results[result_count].took_ms = took[0] == '-' ? -1 : atol(took);
+        if (took[0] == '-' && !gone[id])
+            time_up = 1;            /* somebody still racing when it ended */
+        result_count++;
+    }
+}
+
 /* "1 0:62:11400 1:0:-" becomes "Round 1 results: 1. ana 62 wpm 11.4 s, 2. ben 0 wpm
    did not finish". Stops at the first entry it cannot read. */
 static void print_results(const char *args)
@@ -204,6 +337,7 @@ static void handle_line(const char *line)
     const char *args;
     char name[MAX_NAME + 2];
     int id, ready, ms, round;
+    int *is_ready = readies;
 
     if ((args = proto_args(line, "WELCOME")) != NULL) {
         id = proto_uint(&args);
@@ -212,36 +346,68 @@ static void handle_line(const char *line)
             return;
         player_id = id;
         print_safe(line);
+        quiet = 1;
+        if (ui_enabled() && term_raw() == 0) {
+            lobby_raw = 1;
+            screen = LOBBY_SCREEN;      /* drawn after this batch, once PLAYER has filled it */
+            phase_start = now_ms();
+            ui_clear();
+            redraw = 1;
+        }
     } else if ((args = proto_args(line, "PLAYER")) != NULL) {
         if (sscanf(args, "%d %d %13s", &id, &ready, name) != 3 ||   /* 13 = MAX_NAME + 1 */
             id < 0 || id >= MAX_PLAYERS || ready < 0 || ready > 1 || !name_valid(name))
             return;
         if (names[id][0] == '\0') {
             strcpy(names[id], name);    /* fits: name_valid() checked the length */
-            printf("%s joined\n", name);
+            if (screen == NO_SCREEN)
+                printf("%s joined\n", name);
+            else if (!quiet)
+                set_notice("%s joined", name);
         }
-        if (ready)
-            printf("%s is ready\n", name);
+        if (ready && !is_ready[id]) {
+            if (screen == NO_SCREEN)
+                printf("%s is ready\n", name);
+            else if (!quiet)
+                set_notice("%s is ready", name);
+        }
+        is_ready[id] = ready;
+        redraw = 1;
         fflush(stdout);
     } else if ((args = proto_args(line, "LEFT")) != NULL) {
         if (sscanf(args, "%d", &id) != 1 || id < 0 || id >= MAX_PLAYERS ||
             names[id][0] == '\0')
             return;
-        if (screen) {
+        snprintf(last_left, sizeof last_left, "%s", names[id]);
+        if (screen == RACE_SCREEN || screen == RESULTS_SCREEN) {
             redraw = 1;             /* the row says LEFT */
+        } else if (screen != NO_SCREEN) {
+            if (players_here() <= 2)
+                set_notice("%s left. Waiting for at least one more player", names[id]);
+            else
+                set_notice("%s left", names[id]);
         } else {
             printf("%s left\n", names[id]);
             fflush(stdout);
         }
-        if (racing)
+        if (racing) {
             gone[id] = 1;
-        else
+        } else {
             names[id][0] = '\0';
+            readies[id] = 0;
+            redraw = 1;
+        }
     } else if ((args = proto_args(line, "COUNTDOWN")) != NULL) {
         if (sscanf(args, "%d", &ms) != 1 || ms < 0)
             return;
-        printf("Race starts in %d.%d s\n", ms / 1000, ms % 1000 / 100);
-        fflush(stdout);
+        last_left[0] = '\0';
+        if (lobby_raw) {
+            countdown_ms = ms;
+            show_screen(COUNTDOWN_SCREEN);
+        } else {
+            printf("Race starts in %d.%d s\n", ms / 1000, ms % 1000 / 100);
+            fflush(stdout);
+        }
     } else if ((args = proto_args(line, "START")) != NULL) {
         round = proto_uint(&args);
         if (round <= 0 || *args != ' ')
@@ -252,42 +418,66 @@ static void handle_line(const char *line)
         memset(&typed, 0, sizeof typed);
         from_keyboard.len = 0;
         raw_mode = term_raw() == 0;     /* -1: stdin is a pipe, stay in line mode */
+        lobby_raw = 0;
+        time_up = 0;
         standings_start(&standings, round);
         race_start = now_ms();
-        screen = raw_mode && ui_enabled();  /* drawing typing needs raw keys */
-        if (screen) {
-            ui_clear();
-            draw_race();
+        if (raw_mode && ui_enabled()) {     /* drawing typing needs raw keys */
+            show_screen(RACE_SCREEN);
+            race_start = phase_start;
         } else {
+            screen = NO_SCREEN;
             printf("Round %d: ", round);
             print_safe(args);       /* the sentence, spaces kept */
         }
     } else if ((args = proto_args(line, "RESULTS")) != NULL) {
         standings.racing = 0;       /* a late STANDINGS must not change the last frame */
+        take_results(args);
+        if (ui_enabled() && screen == RACE_SCREEN) {
+            raw_mode = 0;
+            lobby_raw = 1;          /* stay raw: the lobby needs Enter */
+            self_ready = 0;
+            show_screen(RESULTS_SCREEN);
+            return;
+        }
         if (raw_mode) {
             raw_mode = 0;
             term_restore();         /* READY needs line mode back in the lobby */
-            if (screen)
+            if (screen != NO_SCREEN)
                 leave_screen();
             else if (!typed_done(&typed, sentence))
                 putchar('\n');      /* end the half-typed echo line */
         }
         print_results(args);
     } else if (proto_args(line, "LOBBY") != NULL) {
+        Screen before = screen;
+
         if (raw_mode) {             /* LOBBY without RESULTS: restore anyway */
             raw_mode = 0;
             term_restore();
             leave_screen();
         }
-        for (id = 0; id < MAX_PLAYERS; id++)
+        for (id = 0; id < MAX_PLAYERS; id++) {
+            readies[id] = 0;        /* the server resets READY on every return */
             if (gone[id]) {
                 gone[id] = 0;
                 names[id][0] = '\0';
             }
+        }
         racing = 0;
         standings.racing = 0;
-        printf("Back in the lobby. Type READY to race again\n");
-        fflush(stdout);
+        self_ready = 0;
+        if (ui_enabled() && player_id >= 0 && term_raw() == 0) {
+            lobby_raw = 1;
+            if (before == COUNTDOWN_SCREEN && last_left[0] != '\0')
+                set_notice("Countdown stopped: %s left", last_left);
+            else
+                notice[0] = '\0';
+            show_screen(LOBBY_SCREEN);
+        } else {
+            printf("Back in the lobby. Type READY to race again\n");
+            fflush(stdout);
+        }
     } else if ((args = proto_args(line, "STANDINGS")) != NULL) {
         if (standings_take(&standings, args))
             redraw = 1;
@@ -393,8 +583,9 @@ int main(int argc, char **argv)
             wait = last_heard + DEAD_MS;
         if (udp >= 0 && player_id >= 0 && next_hello < wait)
             wait = next_hello;
-        if (screen) {               /* the clock on screen ticks every second */
-            long long tick = race_start + ((now_ms() - race_start) / 1000 + 1) * 1000;
+        if (screen == RACE_SCREEN || screen == COUNTDOWN_SCREEN || screen == RESULTS_SCREEN) {
+            /* the clock on screen ticks every second */
+            long long tick = phase_start + ((now_ms() - phase_start) / 1000 + 1) * 1000;
 
             if (tick < wait)
                 wait = tick;
@@ -423,6 +614,7 @@ int main(int argc, char **argv)
                 last_heard = now_ms();
             while ((more = linebuf_next(&from_server, line)) == 1)
                 handle_line(line);
+            quiet = 0;              /* PLAYER lines from here on are real news */
             if (got == 0 || got == -2 || more < 0) {
                 leave_screen();
                 fprintf(stderr, "disconnected\n");
@@ -432,7 +624,17 @@ int main(int argc, char **argv)
         if (udp >= 0 && FD_ISSET(udp, &fds))
             read_udp(udp);
         if (FD_ISSET(STDIN_FILENO, &fds)) {
-            if (raw_mode) {
+            if (lobby_raw) {
+                got = lobby_keys(sock);
+                if (got < 0) {
+                    perror("send");
+                    return 1;
+                }
+                if (got > 0) {
+                    leave_screen();
+                    return 0;
+                }
+            } else if (raw_mode) {
                 got = race_keys(sock);
                 if (got < 0) {
                     perror("send");
@@ -456,9 +658,10 @@ int main(int argc, char **argv)
             }
         }
 
-        if (screen && (redraw || (now_ms() - race_start) / 1000 != shown_secs)) {
-            draw_race();
-            shown_secs = (now_ms() - race_start) / 1000;
+        if (screen != NO_SCREEN &&
+            (redraw || (now_ms() - phase_start) / 1000 != shown_secs)) {
+            draw_screen();
+            shown_secs = (now_ms() - phase_start) / 1000;
         }
         if (now_ms() - last_heard >= DEAD_MS) {
             leave_screen();

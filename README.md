@@ -18,7 +18,7 @@ make test               # build everything and run the tests
 ./build/client ben      # terminal 3
 ```
 
-Type `READY` and press Enter in both clients to start a race.
+Press Enter in both clients to start a race. When output is piped, type `READY` and Enter instead.
 
 Without a host, the client looks for a server on the local network or this machine. If no server
 answers, it tries this machine over TCP. To reach another machine anyway, connect directly:
@@ -52,7 +52,7 @@ src/client/
   main.c        connection and the select() loop
   term          raw keyboard mode
   udp           discovery and HELLO
-  ui            the screens                      (race done, the rest #15)
+  ui            the screens                      (all four screens)
 data/           the sentences
 tests/          unit tests, and a test against the real server
 ```

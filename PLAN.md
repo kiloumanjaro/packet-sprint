@@ -131,11 +131,11 @@ loop. WSL 2 runs the Linux build unchanged.
 | `src/client/main.c` | Connection and the `select()` loop | M1 done, grows in M3 to M4 |
 | `src/client/term.{h,c}` | Raw keyboard mode | Interface only, M3 |
 | `src/client/udp.{h,c}` | Client side of UDP | Created in M4 |
-| `src/client/ui.{h,c}` | The four screens | Race screen done (#8), the other three in #15 |
+| `src/client/ui.{h,c}` | The four screens | Done (#8, #15) |
 | `tests/test_common.c` | Unit tests for `src/common` | Done |
 | `tests/test_race.c` | Unit tests for the rules | Lobby done, the rest is M2 |
 | `tests/test_sentences.c` | Unit tests for the sentences | Done |
-| `tests/test_ui.c` | The race screen fits 80 columns in the hard cases | Done |
+| `tests/test_ui.c` | All four screens fit 80 columns in the hard cases | Done |
 | `tests/smoke.py` | Starts the real server and client and talks to them | M1 done, grows each milestone |
 
 ## 5. Race rules
@@ -329,7 +329,8 @@ undone. With stdin a terminal, the lobby runs in raw mode, as the race does:
 
 With stdin not a terminal, a typed `READY` line still works, so the pipe tests do not change.
 `check_pty_race` in `tests/smoke.py` writes `READY\n` to a pty: with `\n` counted as Enter it
-still passes, and #15 changes it to write `\r`, which is what a real terminal sends.
+still passes. It has stdout on a pipe, so the client stays in line mode there. `check_pty_screens`
+puts both stdin and stdout on a terminal and presses `\r`, which is what a real terminal sends.
 
 ```
   Press Enter when you are ready. Ctrl-C or Ctrl-D quits.

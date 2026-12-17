@@ -17,6 +17,7 @@ typedef struct {
 } Out;
 
 static int last_rows;           /* height of the frame on screen, 0 = none */
+static int last_top;            /* rows above the rule in the last race frame */
 
 static void put(Out *o, const char *fmt, ...)
 {
@@ -181,6 +182,194 @@ int ui_race_frame(char *buf, int size, const RaceView *v, int width,
     return o.len;
 }
 
+/* The rule, then the header with its right half aligned to the rule, then a blank line. */
+static void header(Out *o, int width, const char *left, const char *right)
+{
+    char head[ROW_MAX + 48];
+    int rule = width < ROW_MAX ? width : ROW_MAX, pad = rule - (int)strlen(left) - (int)strlen(right);
+
+    for (int i = 0; i < rule; i++)
+        put(o, "-");
+    put(o, EOL);
+    snprintf(head, sizeof head, "%s%*s%s", left, pad > 1 ? pad : 1, "", right);
+    put(o, "%.*s" EOL, width, head);
+    put(o, EOL);
+}
+
+static int clamp_width(int width)
+{
+    return width > SCREEN_MAX ? SCREEN_MAX : width < 8 ? 8 : width;
+}
+
+static void text_line(Out *o, int width, const char *text)
+{
+    put(o, "  %.*s" EOL, width - 2, text);
+}
+
+static int present(char (*names)[MAX_NAME + 1], int id)
+{
+    return names[id][0] != '\0';
+}
+
+static const char *ordinal(int n, char buf[8])
+{
+    const char *suffix = n % 100 >= 11 && n % 100 <= 13 ? "th" :
+                         n % 10 == 1 ? "st" : n % 10 == 2 ? "nd" : n % 10 == 3 ? "rd" : "th";
+
+    snprintf(buf, 8, "%d%s", n, suffix);
+    return buf;
+}
+
+int ui_lobby_frame(char *buf, int size, const LobbyView *v, int width, int *rows)
+{
+    Out o = {buf, size, 0};
+    char right[32];
+    int ready = 0, total = 0, r = 4;
+
+    if (size > 0)
+        buf[0] = '\0';
+    width = clamp_width(width);
+    for (int id = 0; id < MAX_PLAYERS; id++)
+        if (present(v->names, id)) {
+            total++;
+            ready += v->ready[id] != 0;
+        }
+
+    put(&o, "\033[H");
+    text_line(&o, width, v->self_ready ? "You are ready. The race starts when everyone is."
+                                       : "Press Enter when you are ready. Ctrl-C or Ctrl-D quits.");
+    text_line(&o, width, v->self_ready ? "Ctrl-C or Ctrl-D quits."
+                                       : "The race starts when everyone is ready.");
+    put(&o, EOL);
+    text_line(&o, width, v->notice);
+    snprintf(right, sizeof right, "%d of %d ready", ready, total);
+    header(&o, width, "Lobby", right);
+    r += 3;
+
+    for (int id = 0; id < MAX_PLAYERS; id++) {
+        char text[ROW_MAX + 32];
+
+        if (!present(v->names, id))
+            continue;
+        snprintf(text, sizeof text, "%c %-12s %s", id == v->self ? '>' : ' ', v->names[id],
+                 v->ready[id] ? "ready" : "waiting");
+        put(&o, "%s%.*s%s" EOL, id == v->self ? BOLD : "", width, text,
+            id == v->self ? ATTR_OFF : "");
+        r++;
+    }
+    put(&o, "\033[J\033[1;1H");
+    *rows = r;
+    return o.len;
+}
+
+int ui_countdown_frame(char *buf, int size, const CountdownView *v, int width, int *rows)
+{
+    Out o = {buf, size, 0};
+    char right[32];
+    int r = 4 + 3;
+
+    if (size > 0)
+        buf[0] = '\0';
+    width = clamp_width(width);
+    put(&o, "\033[H");
+    text_line(&o, width, "The sentence appears here when the race starts.");
+    put(&o, EOL "> _" EOL EOL);
+    snprintf(right, sizeof right, "starts in %d", v->secs > 0 ? v->secs : 0);
+    header(&o, width, "Get ready", right);
+
+    for (int id = 0; id < MAX_PLAYERS; id++) {
+        char text[ROW_MAX + 32], bar[BAR + 1];
+
+        if (!present(v->names, id))
+            continue;
+        memset(bar, '.', BAR);
+        bar[BAR] = '\0';
+        snprintf(text, sizeof text, "%c %-12s [%s] %3d%% %3d wpm", id == v->self ? '>' : ' ',
+                 v->names[id], bar, 0, 0);
+        put(&o, "%s%.*s%s" EOL, id == v->self ? BOLD : "", width, text,
+            id == v->self ? ATTR_OFF : "");
+        r++;
+    }
+    put(&o, "\033[J\033[3;3H");
+    *rows = r;
+    return o.len;
+}
+
+int ui_results_frame(char *buf, int size, const ResultsView *v, int width, int *rows)
+{
+    Out o = {buf, size, 0};
+    int starts[MAX_SENTENCE + 2];
+    char right[32], head[24], summary[96], ord[8];
+    int len = (int)strlen(v->sentence), lines, r, mine = -1;
+
+    if (size > 0)
+        buf[0] = '\0';
+    width = clamp_width(width);
+    if (len > MAX_SENTENCE)
+        len = MAX_SENTENCE;
+    lines = wrap(v->sentence, len, width - 2, starts);
+
+    put(&o, "\033[H");
+    for (int line = 0; line < lines; line++) {
+        put(&o, "  ");
+        for (int i = starts[line]; i < starts[line + 1]; i++)
+            put(&o, "%c", safe(v->sentence[i]));
+        put(&o, EOL);
+    }
+    put(&o, EOL);
+    r = lines + 1;
+
+    for (int i = 0; i < v->count; i++)
+        if (v->results[i].id == v->self)
+            mine = i;
+    summary[0] = '\0';
+    if (mine >= 0) {
+        const Result *s = &v->results[mine];
+
+        if (s->took_ms < 0)
+            snprintf(summary, sizeof summary, "You did not finish: %s of %d, %d wpm",
+                     ordinal(mine + 1, ord), v->count, s->wpm);
+        else if (mine == 0)
+            snprintf(summary, sizeof summary, "You won! %d wpm in %ld.%ld s", s->wpm,
+                     s->took_ms / 1000, s->took_ms % 1000 / 100);
+        else
+            snprintf(summary, sizeof summary, "You came %s of %d: %d wpm in %ld.%ld s",
+                     ordinal(mine + 1, ord), v->count, s->wpm, s->took_ms / 1000,
+                     s->took_ms % 1000 / 100);
+    }
+    put(&o, "  " BOLD "%.*s" ATTR_OFF EOL, width - 2, summary);
+    put(&o, "  %.*s" EOL, width - 2, v->time_up ? "Time is up" : "");
+    r += 2;
+    for (; r < v->top_rows; r++)        /* keep the rule where the race had it */
+        put(&o, EOL);
+
+    snprintf(head, sizeof head, "Round %d results", v->round);
+    snprintf(right, sizeof right, "lobby in %d:%02d", v->secs / 60, v->secs % 60);
+    header(&o, width, head, right);
+    r += 3;
+
+    for (int i = 0; i < v->count; i++) {
+        const Result *s = &v->results[i];
+        char text[ROW_MAX + 32], tail[32];
+
+        if (s->id < 0 || s->id >= MAX_PLAYERS)
+            continue;
+        if (s->took_ms >= 0)
+            snprintf(tail, sizeof tail, "%ld.%ld s", s->took_ms / 1000, s->took_ms % 1000 / 100);
+        else
+            snprintf(tail, sizeof tail, "%s", v->gone[s->id] ? "left" : "did not finish");
+        snprintf(text, sizeof text, "%c %-12s %s %3d wpm  %s", s->id == v->self ? '>' : ' ',
+                 v->names[s->id][0] != '\0' ? v->names[s->id] : "?", ordinal(i + 1, ord),
+                 s->wpm, tail);
+        put(&o, "%s%.*s%s" EOL, s->id == v->self ? BOLD : "", width, text,
+            s->id == v->self ? ATTR_OFF : "");
+        r++;
+    }
+    put(&o, "\033[J\033[1;1H");
+    *rows = r;
+    return o.len;
+}
+
 int ui_enabled(void)
 {
     return isatty(STDOUT_FILENO);
@@ -211,6 +400,43 @@ void ui_race(const RaceView *v)
     fwrite(frame, 1, (size_t)n, stdout);
     fflush(stdout);
     last_rows = rows;
+    last_top = row;                     /* the typing row is the last of the top part */
+}
+
+static void show(const char *frame, int n, int rows)
+{
+    fwrite(frame, 1, (size_t)n, stdout);
+    fflush(stdout);
+    last_rows = rows;
+}
+
+void ui_lobby(const LobbyView *v)
+{
+    static char frame[FRAME_MAX];
+    int rows, n = ui_lobby_frame(frame, sizeof frame, v, screen_width(), &rows);
+
+    show(frame, n, rows);
+}
+
+void ui_countdown(const CountdownView *v)
+{
+    static char frame[FRAME_MAX];
+    int rows, n = ui_countdown_frame(frame, sizeof frame, v, screen_width(), &rows);
+
+    show(frame, n, rows);
+}
+
+void ui_results(const ResultsView *v)
+{
+    static char frame[FRAME_MAX];
+    int rows, n = ui_results_frame(frame, sizeof frame, v, screen_width(), &rows);
+
+    show(frame, n, rows);
+}
+
+int ui_race_top(void)
+{
+    return last_top + 1;                /* plus the status line under the typing */
 }
 
 void ui_race_end(void)
