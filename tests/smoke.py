@@ -339,7 +339,10 @@ def check_pty_screens():
     while scr.poll() is None:           # keep reading: a full terminal blocks the client
         assert time.monotonic() < end, "Ctrl-D did not quit the lobby"
         if select.select([master], [], [], 0.1)[0]:
-            os.read(master, 4096)
+            try:
+                os.read(master, 4096)
+            except OSError:             # Linux: EIO once the client has closed the pty
+                scr.wait(3)
     assert scr.returncode == 0, f"client exit status {scr.returncode}"
     kim.p.stdin.close()
     kim.p.wait(3)
